@@ -513,7 +513,12 @@ pub async fn post_paper_open(
 
     let fee_per_side = (d.cost.fee_bps * 0.5).max(0.0);
     let mut paper = state.paper.write().await;
-    let notional = req.notional_usd.unwrap_or(paper.order_notional_usd);
+    let default_notional = if sym.position_plan.notional_usd >= 50.0 {
+        sym.position_plan.notional_usd
+    } else {
+        paper.order_notional_usd
+    };
+    let notional = req.notional_usd.unwrap_or(default_notional);
     match paper.open_position(
         sym.symbol,
         d.action,

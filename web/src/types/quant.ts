@@ -255,6 +255,53 @@ export interface PaperLedgerSnapshot {
   closedTrades: ClosedPaperTrade[];
 }
 
+export interface PositionPlan {
+  signedWeight: number;
+  allocationPct: number;
+  notionalUsd: number;
+  riskToStopUsd: number;
+  kellyRawPct: number;
+  cvarCapPct: number;
+  bindingConstraint: string;
+}
+
+export interface VolumeProfileLevels {
+  poc: number;
+  vah: number;
+  val: number;
+}
+
+export interface LiquiditySweepEvent {
+  direction: 'None' | 'BullishSweep' | 'BearishSweep';
+  sweptLevel: number;
+  penetrationBps: number;
+  confirmedByFlow: boolean;
+}
+
+export interface StructureFeatures {
+  squeezeIntensity: number;
+  sweepSignalRaw: number;
+  distToPocSigmaSigned: number;
+  vaPosition: number;
+}
+
+export interface StructureMetrics {
+  isReady: boolean;
+  isSqueeze: boolean;
+  squeezeIntensity: number;
+  garchPctRank: number;
+  bbWidth: number;
+  kcWidth: number;
+  atr20: number;
+  tunnelUpper: number;
+  tunnelLower: number;
+  swingHigh?: number;
+  swingLow?: number;
+  sweep: LiquiditySweepEvent;
+  volumeProfile: VolumeProfileLevels;
+  features: StructureFeatures;
+}
+
 export interface SymbolAnalytics {
   symbol: SymbolCode;
   price: number;
@@ -272,6 +319,8 @@ export interface SymbolAnalytics {
   attributions: FactorContribution[];
   alerts: AnomalyAlert[];
   decision: TradeDecision;
+  positionPlan?: PositionPlan;
+  structure?: StructureMetrics;
 }
 
 export interface MarketStatePayload {

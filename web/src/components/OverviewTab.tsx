@@ -311,6 +311,10 @@ export const OverviewTab: React.FC<Props> = React.memo(({
             <span className="legend-swatch" style={{ background: 'var(--ios-red)', opacity: 0.7 }} />
             Ликвидации
           </span>
+          <span className="legend-dot">
+            <span className="legend-swatch" style={{ background: 'var(--ios-indigo)' }} />
+            POC / VA
+          </span>
         </div>
 
         <PriceConeCanvas
@@ -320,6 +324,7 @@ export const OverviewTab: React.FC<Props> = React.memo(({
           liqClusters={sym.derivatives.liqClusters}
           vwapSeries={sym.regime.vwapSeries}
           showVwap={showVwap}
+          structure={sym.structure}
         />
       </section>
 

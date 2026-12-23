@@ -165,7 +165,13 @@ impl EngineHub {
 
     pub fn refresh_snapshot_at(&mut self, now: u64) {
         for eng in &mut self.live_engines {
+            eng.sync_structure_closed_candles(now);
             eng.maybe_update_online_model(now);
+        }
+        if self.mode != FeedMode::Live {
+            for eng in &mut self.sim_engines {
+                eng.sync_structure_closed_candles(now);
+            }
         }
         let live_status = self.live_feed_status(now);
         if self.mode == FeedMode::Live {
@@ -446,6 +452,7 @@ pub async fn bootstrap_binance_rest(
                         eng.flow.reset();
                         eng.deriv.reset();
                         eng.reset_online_model();
+                        eng.reset_structure();
                         eng.open_24h = if open_24h_map[idx] > 0.0 {
                             open_24h_map[idx]
                         } else {
@@ -456,6 +463,7 @@ pub async fn bootstrap_binance_rest(
                         for c in candles {
                             eng.regime.push_candle(c);
                         }
+                        eng.sync_structure_closed_candles(now_ms());
                     }
                 }
             }

@@ -1,15 +1,193 @@
 use std::collections::VecDeque;
 
+use serde::{Deserialize, Serialize};
+
 use crate::types::{
-    sanitize_finite, DecisionConfig, DerivativesMetrics, ExecutionCostBreakdown,
-    FactorContribution, HmmState, OrderBookMetrics, OrderFlowMetrics, RegimeMetrics,
-    TailRiskMetrics, TradeAction, TradeDecision,
+    sanitize_finite, DecisionConfig, DerivativesMetrics, ExecutionCostBreakdown, ExecutionProfile,
+    FactorContribution, HmmState, InstrumentMeta, OrderBookMetrics, OrderFlowMetrics,
+    RegimeMetrics, StructureFeatures, TailRiskMetrics, TradeAction, TradeDecision,
 };
 
 pub const PRIOR_WEIGHTS: [f64; 4] = [0.42, 0.24, 0.20, 0.14];
 const MAX_PENDING_WINDOWS: usize = 64;
-const P_WIN_CEILING: f64 = 0.68;
+pub const P_WIN_FLOOR: f64 = 0.05;
+pub const P_WIN_CEILING: f64 = 0.68;
 const MIN_WARMUP_CANDLES: usize = 40;
+
+// ============================================================================
+// Phase 0: Stationary 26-Feature Schema (Zero Train-Serve Skew Contract)
+// ============================================================================
+
+pub const FEATURE_SCHEMA_VERSION: u32 = 2;
+pub const NUM_MODEL_FEATURES: usize = 26;
+
+/// Canonical ordered feature names shared by Rust (`quant-core`, `quant-backtest`)
+/// and Python (`ml/train_triple_barrier.py`).
+pub const FEATURE_NAMES: [&str; NUM_MODEL_FEATURES] = [
+    // Group 0: Flow & Derivatives (4, side-aligned)
+    "bar_cvd_z",
+    "deriv_funding_z",
+    "deriv_oi_delta_z",
+    "regime_trend_z",
+    // Group 1: Volatility (3)
+    "garch_sigma_pct",
+    "yang_zhang_vol_pct",
+    "horizon_sigma_bps",
+    // Group 2: Fractals & Spectral (5)
+    "hurst_rs",
+    "variance_ratio_5",
+    "permutation_entropy",
+    "spectral_entropy",
+    "dominant_cycle_bars",
+    // Group 3: HMM State Probabilities (3)
+    "hmm_prob_range",
+    "hmm_prob_trend",
+    "hmm_prob_panic",
+    // Group 4: Distribution & Tail Risk (4)
+    "vwap_z_score",
+    "cvar_99_pct",
+    "skewness",
+    "excess_kurtosis",
+    // Group 5: Short-Term Returns & Volume (3)
+    "ret_5m_bps",
+    "ret_15m_bps",
+    "vol_ratio_5m_60m",
+    // Group 6: Causal Price Structure from Module B (4)
+    "squeeze_intensity",
+    "side_aligned_sweep_score",
+    "dist_to_poc_sigma",
+    "va_position",
+];
+
+/// Indicates whether feature `i` is directional and MUST be multiplied by `side_sign` (+1/-1).
+pub const FEATURE_IS_SIDE_ALIGNED: [bool; NUM_MODEL_FEATURES] = [
+    true,  // bar_cvd_z
+    true,  // deriv_funding_z
+    true,  // deriv_oi_delta_z
+    true,  // regime_trend_z
+    false, // garch_sigma_pct
+    false, // yang_zhang_vol_pct
+    false, // horizon_sigma_bps
+    false, // hurst_rs
+    false, // variance_ratio_5
+    false, // permutation_entropy
+    false, // spectral_entropy
+    false, // dominant_cycle_bars
+    false, // hmm_prob_range
+    false, // hmm_prob_trend
+    false, // hmm_prob_panic
+    true,  // vwap_z_score
+    false, // cvar_99_pct
+    true,  // skewness
+    false, // excess_kurtosis
+    true,  // ret_5m_bps
+    true,  // ret_15m_bps
+    false, // vol_ratio_5m_60m
+    false, // squeeze_intensity
+    true,  // side_aligned_sweep_score
+    true,  // dist_to_poc_sigma
+    true,  // va_position
+];
+
+/// Deterministic 64-bit FNV-1a fingerprint of the feature schema version, names, and alignment flags.
+/// Exported to `meta.json` by Python and verified at startup by `OnnxProbabilityModel`.
+pub fn feature_schema_fingerprint() -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let prime: u64 = 0x100000001b3;
+    for b in FEATURE_SCHEMA_VERSION.to_le_bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(prime);
+    }
+    for (name, aligned) in FEATURE_NAMES.iter().zip(FEATURE_IS_SIDE_ALIGNED.iter()) {
+        for b in name.as_bytes() {
+            hash ^= *b as u64;
+            hash = hash.wrapping_mul(prime);
+        }
+        hash ^= if *aligned { 1 } else { 0 };
+        hash = hash.wrapping_mul(prime);
+    }
+    hash
+}
+
+/// Stationary 26-feature row for tabular ML inference (ONNX) and backtest dataset export.
+/// All directional features (`FEATURE_IS_SIDE_ALIGNED[i] == true`) are already multiplied by `side_sign`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ModelFeatureRow {
+    pub values: [f32; NUM_MODEL_FEATURES],
+    /// +1.0 for Long candidate, -1.0 for Short candidate
+    pub side_sign: f32,
+}
+
+impl ModelFeatureRow {
+    /// Builds a sanitized, side-aligned 26-feature row from core engine outputs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build(
+        side_sign: f64,
+        bar_cvd_z: f64,
+        deriv_funding_z: f64,
+        deriv_oi_delta_z: f64,
+        regime_trend_z: f64,
+        regime: &RegimeMetrics,
+        horizon_sigma_bps: f64,
+        tail: &TailRiskMetrics,
+        ret_5m_bps: f64,
+        ret_15m_bps: f64,
+        vol_ratio_5m_60m: f64,
+        structure: &StructureFeatures,
+    ) -> Self {
+        let s = if side_sign < 0.0 { -1.0 } else { 1.0 };
+        let raw: [f64; NUM_MODEL_FEATURES] = [
+            bar_cvd_z,
+            deriv_funding_z,
+            deriv_oi_delta_z,
+            regime_trend_z,
+            regime.garch_sigma_pct,
+            regime.yang_zhang_vol_pct,
+            horizon_sigma_bps,
+            regime.hurst_rs,
+            regime.variance_ratio_5,
+            regime.permutation_entropy,
+            regime.spectral_entropy,
+            regime.dominant_cycle_bars,
+            regime.hmm_probs[0],
+            regime.hmm_probs[1],
+            regime.hmm_probs[2],
+            regime.vwap_z_score,
+            tail.cvar_99_pct,
+            tail.skewness,
+            tail.excess_kurtosis,
+            ret_5m_bps,
+            ret_15m_bps,
+            vol_ratio_5m_60m,
+            structure.squeeze_intensity,
+            structure.sweep_signal_raw,
+            structure.dist_to_poc_sigma_signed,
+            structure.va_position,
+        ];
+
+        let mut values = [0.0_f32; NUM_MODEL_FEATURES];
+        for i in 0..NUM_MODEL_FEATURES {
+            let v = sanitize_finite(raw[i], 0.0);
+            let aligned = if FEATURE_IS_SIDE_ALIGNED[i] { v * s } else { v };
+            values[i] = sanitize_finite(aligned, 0.0) as f32;
+        }
+        Self {
+            values,
+            side_sign: s as f32,
+        }
+    }
+}
+
+/// Calibrated output of any `ProbabilityModel` for Meta-Labeling.
+/// Note: `p_win` spans `[0.05, 0.68]` so models can cleanly reject low-probability entries
+/// under asymmetric R:R barriers.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelPrediction {
+    pub signed_score: f64, // [-1.0, 1.0]
+    pub p_win: f64,        // Calibrated win probability in [0.05, 0.68]
+    pub raw_logit: f64,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct FeatureVector {
@@ -34,12 +212,58 @@ impl FeatureVector {
     }
 }
 
-/// Pluggable probability model slot — allows swapping OnlineAdaptiveModel for ONNX/LightGBM in Stage 3.
+/// Pluggable probability model slot — supports both legacy 4-factor `OnlineAdaptiveModel`
+/// and full 26-feature ONNX/LightGBM Meta-Labeling models (`predict_tabular`).
 pub trait ProbabilityModel: Send + Sync {
     fn model_name(&self) -> &'static str;
+
+    fn schema_version(&self) -> u32 {
+        FEATURE_SCHEMA_VERSION
+    }
+
+    /// Legacy 4-factor interface preserved for backward compatibility with Stage 1 engine.
     /// Returns `(signed_score in [-1, 1], calibrated p_win in [0.50, 0.68])`.
     fn predict(&self, features: &FeatureVector) -> (f64, f64);
+
+    /// Phase 0 / Module A tabular Meta-Labeling interface.
+    /// Returns calibrated `ModelPrediction` with `p_win` in `[0.05, 0.68]`.
+    fn predict_tabular(&self, features: &ModelFeatureRow) -> ModelPrediction {
+        // Default bridge for 4-factor models using group 0 + structure features
+        let s = if features.side_sign < 0.0 { -1.0 } else { 1.0 };
+        let z0 = (features.values[0] as f64 * s).clamp(-3.0, 3.0);
+        let z1 = ((features.values[1] as f64 + features.values[2] as f64) * 0.5 * s).clamp(-3.0, 3.0);
+        let z2 = (features.values[3] as f64 * s).clamp(-3.0, 3.0);
+        let z3 = (features.values[23] as f64 * 1.5 * s).clamp(-3.0, 3.0);
+        let perm_ent = (features.values[9] as f64).clamp(0.0, 1.0);
+        let quality = ((1.0 - perm_ent) * 100.0).clamp(15.0, 95.0);
+        let fv = FeatureVector {
+            factor_z: [z0, z1, z2, z3],
+            confidence_quality: quality,
+        };
+        let (signed_score, p_legacy) = self.predict(&fv);
+        // If directional score disagrees with candidate side_sign, reflect below 0.50
+        let aligned_agreement = signed_score * s;
+        let p_win = if aligned_agreement >= 0.0 {
+            p_legacy
+        } else {
+            (1.0 - p_legacy).clamp(P_WIN_FLOOR, 0.50)
+        };
+        let p_clamped = sanitize_finite(p_win, 0.50).clamp(P_WIN_FLOOR, P_WIN_CEILING);
+        let raw_logit = sanitize_finite((p_clamped / (1.0 - p_clamped)).ln(), 0.0);
+        ModelPrediction {
+            signed_score: sanitize_finite(signed_score, 0.0).clamp(-1.0, 1.0),
+            p_win: p_clamped,
+            raw_logit,
+        }
+    }
+
     fn effective_weights(&self) -> [f64; 4];
+
+    /// Aggregated feature-group importance across `[flow, deriv, regime, structure_or_micro]`.
+    fn group_importance(&self) -> [f64; 4] {
+        self.effective_weights()
+    }
+
     fn resolved_samples(&self) -> u64;
     fn brier_score(&self) -> f64;
 }
@@ -54,7 +278,7 @@ struct PendingObservation {
 }
 
 /// Lightweight regularized online logistic calibrator with forgetting factor.
-/// Adapts factor weights dynamically on resolved 15m windows while shrinking toward institutional priors.
+/// Adapts factor weights dynamically on resolved windows while shrinking toward institutional priors.
 #[derive(Debug, Clone)]
 pub struct OnlineAdaptiveModel {
     weights: [f64; 4],
@@ -267,6 +491,7 @@ impl DecisionEngine {
         sanitize_finite(ann_pct * frac * 100.0, 0.0).max(0.0)
     }
 
+    /// Legacy Stage 1 evaluation entrypoint (preserved for 100% backward compatibility).
     #[allow(clippy::too_many_arguments)]
     pub fn evaluate(
         config: &DecisionConfig,
@@ -280,12 +505,109 @@ impl DecisionEngine {
         confidence_quality: f64,
         model: &dyn ProbabilityModel,
     ) -> TradeDecision {
+        Self::evaluate_v2(
+            config,
+            false,
+            None,
+            candles_count,
+            book.mid_price,
+            Some(book),
+            Some(flow),
+            regime,
+            Some(deriv),
+            tail,
+            attributions,
+            confidence_quality,
+            None,
+            model,
+        )
+    }
+
+    /// Profile-aware evaluation helper (handles `long_only`, `horizon_mins`, `taker_fee_bps`, and tick rounding).
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_for_profile(
+        profile: ExecutionProfile,
+        order_notional_usd: f64,
+        meta: Option<&InstrumentMeta>,
+        candles_count: usize,
+        last_price: f64,
+        book: Option<&OrderBookMetrics>,
+        flow: Option<&OrderFlowMetrics>,
+        regime: &RegimeMetrics,
+        deriv: Option<&DerivativesMetrics>,
+        tail: &TailRiskMetrics,
+        attributions: &[FactorContribution],
+        confidence_quality: f64,
+        tabular_row: Option<&ModelFeatureRow>,
+        model: &dyn ProbabilityModel,
+    ) -> TradeDecision {
+        let cfg = profile.decision_config(order_notional_usd);
+        Self::evaluate_v2(
+            &cfg,
+            profile.is_long_only(),
+            meta,
+            candles_count,
+            last_price,
+            book,
+            flow,
+            regime,
+            deriv,
+            tail,
+            attributions,
+            confidence_quality,
+            tabular_row,
+            model,
+        )
+    }
+
+    /// Unified Phase 0 / v2 decision evaluator supporting:
+    /// - Spot / TON DEX assets without L2 book or derivatives (`Option<&OrderBookMetrics>`, `Option<&DerivativesMetrics>`)
+    /// - `long_only` venue enforcement (Telegram Wallet / Spot)
+    /// - Full Meta-Labeling probability range `p_win in [0.05, 0.68]` when `tabular_row` is provided
+    /// - Exact `InstrumentMeta::round_to_tick` rounding of entry, SL, and TP
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_v2(
+        config: &DecisionConfig,
+        long_only: bool,
+        meta: Option<&InstrumentMeta>,
+        candles_count: usize,
+        last_price: f64,
+        book: Option<&OrderBookMetrics>,
+        flow: Option<&OrderFlowMetrics>,
+        regime: &RegimeMetrics,
+        deriv: Option<&DerivativesMetrics>,
+        tail: &TailRiskMetrics,
+        attributions: &[FactorContribution],
+        confidence_quality: f64,
+        tabular_row: Option<&ModelFeatureRow>,
+        model: &dyn ProbabilityModel,
+    ) -> TradeDecision {
         let horizon_mins = config.horizon_mins.max(1);
         let features = FeatureVector::from_attributions(attributions, confidence_quality);
-        let (signed_score, p_win) = model.predict(&features);
+        let (signed_score, p_win) = if let Some(row) = tabular_row {
+            let pred = model.predict_tabular(row);
+            (
+                sanitize_finite(pred.signed_score, 0.0).clamp(-1.0, 1.0),
+                sanitize_finite(pred.p_win, 0.50).clamp(P_WIN_FLOOR, P_WIN_CEILING),
+            )
+        } else {
+            let (s, p) = model.predict(&features);
+            (
+                sanitize_finite(s, 0.0).clamp(-1.0, 1.0),
+                sanitize_finite(p, 0.50).clamp(P_WIN_FLOOR, P_WIN_CEILING),
+            )
+        };
         let horizon_sigma_bps = Self::horizon_sigma_bps(regime, horizon_mins);
 
-        let candidate_side = if signed_score > 0.04 {
+        let candidate_side = if let Some(row) = tabular_row {
+            if row.side_sign > 0.0 {
+                TradeAction::Long
+            } else if row.side_sign < 0.0 {
+                TradeAction::Short
+            } else {
+                TradeAction::NoTrade
+            }
+        } else if signed_score > 0.04 {
             TradeAction::Long
         } else if signed_score < -0.04 {
             TradeAction::Short
@@ -293,24 +615,19 @@ impl DecisionEngine {
             TradeAction::NoTrade
         };
 
-        let mid = sanitize_finite(book.mid_price, 0.0);
-        let entry_price = match candidate_side {
-            TradeAction::Long => {
-                if book.best_ask.is_finite() && book.best_ask > 0.0 {
-                    book.best_ask
-                } else {
-                    mid
-                }
-            }
-            TradeAction::Short => {
-                if book.best_bid.is_finite() && book.best_bid > 0.0 {
-                    book.best_bid
-                } else {
-                    mid
-                }
-            }
-            TradeAction::NoTrade => mid,
+        let mid = book
+            .map(|b| sanitize_finite(b.mid_price, 0.0))
+            .filter(|&m| m > 0.0)
+            .unwrap_or_else(|| sanitize_finite(last_price, 0.0).max(0.0));
+
+        let raw_entry_price = match (candidate_side, book) {
+            (TradeAction::Long, Some(b)) if b.best_ask.is_finite() && b.best_ask > 0.0 => b.best_ask,
+            (TradeAction::Short, Some(b)) if b.best_bid.is_finite() && b.best_bid > 0.0 => b.best_bid,
+            _ => mid,
         };
+        let entry_price = meta
+            .map(|m| m.round_to_tick(raw_entry_price))
+            .unwrap_or_else(|| sanitize_finite(raw_entry_price, 0.0).max(0.0));
 
         // Regime-adaptive stop-loss and take-profit geometry anchored to GARCH(1,1) horizon volatility
         let (tp_mult, sl_mult) = match regime.hmm_state {
@@ -326,7 +643,7 @@ impl DecisionEngine {
             0.0
         };
 
-        let (stop_loss_price, take_profit_price) = if entry_price > 0.0 && tp_bps > 0.0 && sl_bps > 0.0 {
+        let (raw_sl, raw_tp) = if entry_price > 0.0 && tp_bps > 0.0 && sl_bps > 0.0 {
             match candidate_side {
                 TradeAction::Long => (
                     sanitize_finite(entry_price * (1.0 - sl_bps / 10_000.0), entry_price),
@@ -342,10 +659,17 @@ impl DecisionEngine {
             (entry_price.max(0.0), entry_price.max(0.0))
         };
 
+        let stop_loss_price = meta.map(|m| m.round_to_tick(raw_sl)).unwrap_or(raw_sl);
+        let take_profit_price = meta.map(|m| m.round_to_tick(raw_tp)).unwrap_or(raw_tp);
+
         // Full round-trip execution cost breakdown (taker fees + spread + Kyle's lambda market impact)
         let fee_bps = sanitize_finite(2.0 * config.taker_fee_bps.max(0.0), 20.0);
-        let spread_bps = sanitize_finite(book.spread_bps, 5.0).clamp(0.5, 500.0);
-        let kyle = sanitize_finite(flow.kyle_lambda_bps_per_m, 0.0).clamp(0.0, 5_000.0);
+        let spread_bps = book
+            .map(|b| sanitize_finite(b.spread_bps, 5.0).clamp(0.5, 500.0))
+            .unwrap_or(5.0);
+        let kyle = flow
+            .map(|f| sanitize_finite(f.kyle_lambda_bps_per_m, 0.0).clamp(0.0, 5_000.0))
+            .unwrap_or(0.0);
         let notional = sanitize_finite(config.order_notional_usd, 1_000.0).max(0.0);
         let impact_bps = sanitize_finite(2.0 * kyle * (notional / 1_000_000.0), 0.0).clamp(0.0, 250.0);
         let total_cost_bps = sanitize_finite(fee_bps + spread_bps + impact_bps, fee_bps);
@@ -360,7 +684,11 @@ impl DecisionEngine {
         // --- Hard Veto Gates (protect capital from fee bleed, noise, spoofing, panic counter-trend) ---
         let mut veto_reasons = Vec::new();
 
-        if !entry_price.is_finite() || entry_price <= 0.0 || !horizon_sigma_bps.is_finite() || horizon_sigma_bps <= 0.0 {
+        if !entry_price.is_finite()
+            || entry_price <= 0.0
+            || !horizon_sigma_bps.is_finite()
+            || horizon_sigma_bps <= 0.0
+        {
             veto_reasons.push("Некорректная цена или нулевая волатильность горизонта".to_string());
         }
         if candles_count < MIN_WARMUP_CANDLES {
@@ -371,8 +699,12 @@ impl DecisionEngine {
         if candidate_side == TradeAction::NoTrade {
             veto_reasons.push("Нейтральный баланс факторов — нет направленного перевеса".to_string());
         }
-        if config.long_only && candidate_side == TradeAction::Short {
-            veto_reasons.push("Профиль площадки только Long — шорт заблокирован".to_string());
+        let effective_long_only = long_only || config.long_only;
+        if effective_long_only && candidate_side == TradeAction::Short {
+            veto_reasons.push(
+                "Профиль площадки поддерживает только покупки (Long-Only: Short заблокирован)"
+                    .to_string(),
+            );
         }
         if ev_net_bps < config.min_ev_bps {
             veto_reasons.push(format!(
@@ -387,25 +719,29 @@ impl DecisionEngine {
                 "Высокий рыночный шум (энтропия {perm_entropy:.2}, качество сигнала {conf_q:.0}%)"
             ));
         }
-        let spoof = sanitize_finite(book.spoofing_churn_score, 0.0);
-        if spoof > 0.72 {
-            veto_reasons.push(format!(
-                "Высокий риск спуфинга у спреда ({:.0}% > 72%)",
-                spoof * 100.0
-            ));
-        }
-        let vpin = sanitize_finite(flow.vpin, 0.0);
-        if regime.hmm_state == HmmState::HighVolPanic && vpin > 0.75 {
-            let opposes_cascade = match candidate_side {
-                TradeAction::Long => flow.cvd_1m < 0.0 || flow.hawkes_imbalance < -0.2,
-                TradeAction::Short => flow.cvd_1m > 0.0 || flow.hawkes_imbalance > 0.2,
-                TradeAction::NoTrade => false,
-            };
-            if opposes_cascade {
+        if let Some(b) = book {
+            let spoof = sanitize_finite(b.spoofing_churn_score, 0.0);
+            if spoof > 0.72 {
                 veto_reasons.push(format!(
-                    "Запрет контр-тренда в панике при токсичном потоке (VPIN {:.0}%)",
-                    vpin * 100.0
+                    "Высокий риск спуфинга у спреда ({:.0}% > 72%)",
+                    spoof * 100.0
                 ));
+            }
+        }
+        if let Some(f) = flow {
+            let vpin = sanitize_finite(f.vpin, 0.0);
+            if regime.hmm_state == HmmState::HighVolPanic && vpin > 0.75 {
+                let opposes_cascade = match candidate_side {
+                    TradeAction::Long => f.cvd_1m < 0.0 || f.hawkes_imbalance < -0.2,
+                    TradeAction::Short => f.cvd_1m > 0.0 || f.hawkes_imbalance > 0.2,
+                    TradeAction::NoTrade => false,
+                };
+                if opposes_cascade {
+                    veto_reasons.push(format!(
+                        "Запрет контр-тренда в панике при токсичном потоке (VPIN {:.0}%)",
+                        vpin * 100.0
+                    ));
+                }
             }
         }
 
@@ -431,16 +767,18 @@ impl DecisionEngine {
             ));
         }
         if tail.cvar_99_pct.is_finite() && tail.cvar_99_pct > 0.0 {
+            let basis_str = deriv
+                .map(|d| format!(" · Базис: {:+.1} bps", sanitize_finite(d.basis_bps, 0.0)))
+                .unwrap_or_default();
             rationale.push(format!(
-                "Хвостовой риск CVaR 99%: {:.2}% · Базис: {:+.1} bps",
+                "Хвостовой риск CVaR 99%: {:.2}%{basis_str}",
                 tail.cvar_99_pct,
-                sanitize_finite(deriv.basis_bps, 0.0)
             ));
         }
 
         TradeDecision {
             profile: config.profile,
-            long_only: config.long_only,
+            long_only: effective_long_only,
             action,
             candidate_side,
             horizon_mins,
@@ -461,7 +799,7 @@ impl DecisionEngine {
             model_name: model.model_name().to_string(),
             online_samples: model.resolved_samples(),
             online_brier: model.brier_score(),
-            online_weights: model.effective_weights(),
+            online_weights: model.group_importance(),
             veto_reasons,
             rationale,
         }
@@ -473,7 +811,13 @@ mod tests {
     use super::*;
     use crate::types::{GarchConePoint, PositioningQuadrant};
 
-    fn fixture_metrics(sigma_15m_pct: f64, spoof: f64, entropy: f64, hmm: HmmState, vpin: f64) -> (
+    fn fixture_metrics(
+        sigma_15m_pct: f64,
+        spoof: f64,
+        entropy: f64,
+        hmm: HmmState,
+        vpin: f64,
+    ) -> (
         OrderBookMetrics,
         OrderFlowMetrics,
         RegimeMetrics,
@@ -577,10 +921,134 @@ mod tests {
         ]
     }
 
+    fn strong_bear_attrs() -> Vec<FactorContribution> {
+        vec![
+            FactorContribution { name: "OrderFlow".into(), weight: 0.42, z_score: -2.6, contribution: -36.4 },
+            FactorContribution { name: "Derivatives".into(), weight: 0.24, z_score: -1.8, contribution: -14.4 },
+            FactorContribution { name: "Regime".into(), weight: 0.20, z_score: -1.6, contribution: -10.6 },
+            FactorContribution { name: "Micro".into(), weight: 0.14, z_score: -1.0, contribution: -4.6 },
+        ]
+    }
+
+    struct DummyRejectingMetaModel;
+
+    impl ProbabilityModel for DummyRejectingMetaModel {
+        fn model_name(&self) -> &'static str {
+            "DummyMetaLightGBM"
+        }
+        fn predict(&self, _features: &FeatureVector) -> (f64, f64) {
+            (0.0, 0.50)
+        }
+        fn predict_tabular(&self, _features: &ModelFeatureRow) -> ModelPrediction {
+            ModelPrediction {
+                signed_score: 0.2,
+                p_win: 0.28, // Below 0.50: must NOT be clipped upward to 0.50!
+                raw_logit: -0.94,
+            }
+        }
+        fn effective_weights(&self) -> [f64; 4] {
+            PRIOR_WEIGHTS
+        }
+        fn resolved_samples(&self) -> u64 {
+            500
+        }
+        fn brier_score(&self) -> f64 {
+            0.21
+        }
+    }
+
+    #[test]
+    fn test_feature_schema_constants_and_side_alignment() {
+        assert_eq!(FEATURE_NAMES.len(), NUM_MODEL_FEATURES);
+        assert_eq!(FEATURE_IS_SIDE_ALIGNED.len(), NUM_MODEL_FEATURES);
+        let fp = feature_schema_fingerprint();
+        assert_ne!(fp, 0);
+
+        let (_b, _f, regime, _d, tail) =
+            fixture_metrics(0.65, 0.2, 0.4, HmmState::DirectionalTrend, 0.3);
+        let st = StructureFeatures {
+            squeeze_intensity: 0.6,
+            sweep_signal_raw: 1.0,
+            dist_to_poc_sigma_signed: 0.5,
+            va_position: 0.25,
+        };
+        let long_row = ModelFeatureRow::build(
+            1.0, 2.0, 0.5, 1.0, 1.5, &regime, 65.0, &tail, 10.0, 25.0, 1.4, &st,
+        );
+        let short_row = ModelFeatureRow::build(
+            -1.0, 2.0, 0.5, 1.0, 1.5, &regime, 65.0, &tail, 10.0, 25.0, 1.4, &st,
+        );
+        // Side-aligned feature flips sign
+        assert!((long_row.values[0] + short_row.values[0]).abs() < 1e-6);
+        assert!((long_row.values[23] + short_row.values[23]).abs() < 1e-6);
+        // Non-directional feature stays invariant
+        assert!((long_row.values[4] - short_row.values[4]).abs() < 1e-6);
+        assert!((long_row.values[22] - short_row.values[22]).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_meta_labeling_allows_p_win_below_half_to_veto_bad_trade() {
+        let (book, flow, regime, deriv, tail) =
+            fixture_metrics(0.80, 0.20, 0.40, HmmState::DirectionalTrend, 0.30);
+        let st = StructureFeatures::default();
+        let row = ModelFeatureRow::build(
+            1.0, 1.0, 0.5, 0.5, 1.0, &regime, 80.0, &tail, 5.0, 15.0, 1.2, &st,
+        );
+        let model = DummyRejectingMetaModel;
+        let dec = DecisionEngine::evaluate_for_profile(
+            ExecutionProfile::BybitPerp,
+            1_000.0,
+            None,
+            120,
+            book.mid_price,
+            Some(&book),
+            Some(&flow),
+            &regime,
+            Some(&deriv),
+            &tail,
+            &strong_bull_attrs(),
+            80.0,
+            Some(&row),
+            &model,
+        );
+        assert!((dec.p_win - 0.28).abs() < 1e-9);
+        assert_eq!(dec.action, TradeAction::NoTrade);
+        assert!(dec.ev_net_bps < 0.0);
+    }
+
+    #[test]
+    fn test_telegram_wallet_profile_blocks_shorts_and_uses_4h_horizon() {
+        let (book, flow, regime, deriv, tail) =
+            fixture_metrics(0.95, 0.20, 0.40, HmmState::DirectionalTrend, 0.30);
+        let model = OnlineAdaptiveModel::new();
+        let dec = DecisionEngine::evaluate_for_profile(
+            ExecutionProfile::TelegramWalletSpot,
+            1_000.0,
+            None,
+            120,
+            book.mid_price,
+            Some(&book),
+            Some(&flow),
+            &regime,
+            Some(&deriv),
+            &tail,
+            &strong_bear_attrs(),
+            80.0,
+            None,
+            &model,
+        );
+        assert_eq!(dec.horizon_mins, 240);
+        assert_eq!(dec.action, TradeAction::NoTrade);
+        assert!(dec
+            .veto_reasons
+            .iter()
+            .any(|r| r.contains("Long-Only")));
+    }
+
     #[test]
     fn test_flat_low_vol_market_forced_to_no_trade_by_fees() {
         let (book, flow, regime, deriv, tail) =
-            fixture_metrics(0.10, 0.20, 0.45, HmmState::LowVolRange, 0.30); // 10 bps sigma_15m
+            fixture_metrics(0.10, 0.20, 0.45, HmmState::LowVolRange, 0.30);
         let model = OnlineAdaptiveModel::new();
         let dec = DecisionEngine::evaluate(
             &DecisionConfig::default(),
@@ -602,7 +1070,7 @@ mod tests {
     #[test]
     fn test_strong_trend_with_sufficient_vol_triggers_valid_long() {
         let (book, flow, regime, deriv, tail) =
-            fixture_metrics(0.65, 0.25, 0.45, HmmState::DirectionalTrend, 0.40); // 65 bps sigma_15m
+            fixture_metrics(0.65, 0.25, 0.45, HmmState::DirectionalTrend, 0.40);
         let model = OnlineAdaptiveModel::new();
         let dec = DecisionEngine::evaluate(
             &DecisionConfig::default(),
@@ -653,10 +1121,9 @@ mod tests {
             confidence_quality: 80.0,
         };
         let t0 = 1_700_000_000_000u64;
-        // Record 12 winning 15m observations where factor[0] accurately predicts upward moves
         for k in 0..30u64 {
             let ts = t0 + k * 60_000;
-            let px = 50_000.0 + (k as f64) * 35.0; // steady +7 bps/min -> +105 bps per 15m
+            let px = 50_000.0 + (k as f64) * 35.0;
             model.observe(ts, px, 50.0, &f_pos, 15);
         }
         assert!(model.resolved_samples() >= 10);
@@ -665,35 +1132,5 @@ mod tests {
         let sum: f64 = w.iter().sum();
         assert!((sum - 1.0).abs() < 1e-9);
         assert!(w[0] > PRIOR_WEIGHTS[0], "Predictive factor 0 weight should grow");
-    }
-
-    #[test]
-    fn test_telegram_wallet_profile_blocks_shorts_and_applies_high_fees() {
-        let (book, flow, regime, deriv, tail) =
-            fixture_metrics(0.80, 0.20, 0.45, HmmState::DirectionalTrend, 0.40);
-        let bear_attrs = vec![
-            FactorContribution { name: "OrderFlow".into(), weight: 0.42, z_score: -2.7, contribution: -37.8 },
-            FactorContribution { name: "Derivatives".into(), weight: 0.24, z_score: -1.8, contribution: -14.4 },
-            FactorContribution { name: "Regime".into(), weight: 0.20, z_score: -1.6, contribution: -10.6 },
-            FactorContribution { name: "Micro".into(), weight: 0.14, z_score: -1.0, contribution: -4.6 },
-        ];
-        let model = OnlineAdaptiveModel::new();
-        let cfg = crate::types::ExecutionProfile::TelegramWalletSpot.to_decision_config();
-        let dec = DecisionEngine::evaluate(
-            &cfg,
-            120,
-            &book,
-            &flow,
-            &regime,
-            &deriv,
-            &tail,
-            &bear_attrs,
-            80.0,
-            &model,
-        );
-        assert_eq!(dec.candidate_side, TradeAction::Short);
-        assert_eq!(dec.action, TradeAction::NoTrade);
-        assert!((dec.cost.fee_bps - 160.0).abs() < 1e-6);
-        assert!(dec.veto_reasons.iter().any(|r| r.contains("только Long")));
     }
 }

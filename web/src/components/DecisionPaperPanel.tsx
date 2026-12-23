@@ -19,10 +19,10 @@ import { fmtSigned, fmtUsd } from '../utils/format';
 import { AnimatedNumber } from './AnimatedNumber';
 
 const PROFILE_OPTIONS: { value: ExecutionProfile; label: string }[] = [
-  { value: 'BybitPerp', label: 'Bybit Perp (5.5 bps · L/S)' },
-  { value: 'OkxSwap', label: 'OKX Swap (5.0 bps · L/S)' },
-  { value: 'BinanceSpot', label: 'Binance Spot (10 bps · Long)' },
-  { value: 'TelegramWalletSpot', label: 'TG Wallet (80 bps · Long)' },
+  { value: 'BybitPerp', label: 'Bybit Perp (5.5 bps · 15м)' },
+  { value: 'OkxSwap', label: 'OKX Swap (5.0 bps · 15м)' },
+  { value: 'BinanceSpot', label: 'Binance Spot (10 bps · 60м)' },
+  { value: 'TelegramWalletSpot', label: 'TG Wallet (80 bps · 4ч Long)' },
 ];
 
 export const DecisionPaperPanel: React.FC<{ sym: SymbolAnalytics }> = ({ sym }) => {
@@ -63,10 +63,14 @@ export const DecisionPaperPanel: React.FC<{ sym: SymbolAnalytics }> = ({ sym }) 
 
   async function handleCopyPlan() {
     const sideRu = d.action === 'Long' ? 'LONG' : d.action === 'Short' ? 'SHORT' : 'NO TRADE';
+    const qp = sym.positionPlan;
+    const qpLine = qp && qp.notionalUsd > 0
+      ? `\nQP Size: ${fmtUsd(qp.notionalUsd, 0)} (${qp.allocationPct.toFixed(1)}% · Risk ${fmtUsd(qp.riskToStopUsd, 0)} · Cap: ${qp.bindingConstraint})`
+      : '';
     const text =
       `${sym.symbol} ${sideRu} (${d.profile}, ${d.horizonMins}m)\n` +
       `Entry: ${fmtUsd(d.entryPrice)} | SL: ${fmtUsd(d.stopLossPrice)} | TP: ${fmtUsd(d.takeProfitPrice)}\n` +
-      `P(win): ${(d.pWin * 100).toFixed(1)}% | R:R: ${d.rewardRiskRatio.toFixed(2)} | EV_net: ${fmtSigned(d.evNetBps, 1)} bps (Costs: ${d.cost.totalCostBps.toFixed(1)} bps)`;
+      `P(win): ${(d.pWin * 100).toFixed(1)}% | R:R: ${d.rewardRiskRatio.toFixed(2)} | EV_net: ${fmtSigned(d.evNetBps, 1)} bps (Costs: ${d.cost.totalCostBps.toFixed(1)} bps)${qpLine}`;
     try {
       await navigator.clipboard.writeText(text);
       setCopied(true);
@@ -236,15 +240,65 @@ export const DecisionPaperPanel: React.FC<{ sym: SymbolAnalytics }> = ({ sym }) 
           </div>
 
           <div className="metric-tile">
-            <div style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>Вход / SL / TP</div>
-            <div className="tabular" style={{ fontSize: 12.5, fontWeight: 800, lineHeight: 1.35 }}>
-              <div>{fmtUsd(d.entryPrice)}</div>
-              <div style={{ fontSize: 10.5, fontWeight: 600 }}>
-                <span style={{ color: 'var(--ios-red)' }}>SL {fmtUsd(d.stopLossPrice)}</span> ·{' '}
-                <span style={{ color: 'var(--ios-green)' }}>TP {fmtUsd(d.takeProfitPrice)}</span>
-              </div>
+            <div style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>QP-сайзер (ADMM)</div>
+            <div className="tabular" style={{ fontSize: 15, fontWeight: 800, color: sym.positionPlan && sym.positionPlan.notionalUsd > 0 ? 'var(--ios-green)' : 'var(--text-primary)' }}>
+              {sym.positionPlan && sym.positionPlan.notionalUsd > 0
+                ? `${fmtUsd(sym.positionPlan.notionalUsd, 0)} (${sym.positionPlan.allocationPct.toFixed(1)}%)`
+                : '$0 (0.0%)'}
+            </div>
+            <div className="tabular" style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>
+              {sym.positionPlan
+                ? `риск ${fmtUsd(sym.positionPlan.riskToStopUsd, 0)} · ${sym.positionPlan.bindingConstraint}`
+                : 'Kelly / CVaR'}
             </div>
           </div>
+        </div>
+
+        {/* Price Entry/SL/TP + Causal Structure Strip (POC / VAH / VAL / Squeeze / Sweep) */}
+        <div
+          className="tabular"
+          style={{
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8,
+            padding: '7px 10px',
+            borderRadius: 12,
+            background: 'rgba(120,130,150,0.09)',
+            fontSize: 11.5,
+            marginBottom: 10,
+          }}
+        >
+          <span>
+            Вход <strong>{fmtUsd(d.entryPrice)}</strong> ·{' '}
+            <span style={{ color: 'var(--ios-red)' }}>SL {fmtUsd(d.stopLossPrice)}</span> ·{' '}
+            <span style={{ color: 'var(--ios-green)' }}>TP {fmtUsd(d.takeProfitPrice)}</span>
+          </span>
+          {sym.structure && sym.structure.volumeProfile.poc > 0 && (
+            <span style={{ color: 'var(--text-secondary)' }}>
+              POC <strong style={{ color: 'var(--ios-indigo)' }}>{fmtUsd(sym.structure.volumeProfile.poc)}</strong> · VA [
+              {fmtUsd(sym.structure.volumeProfile.val, 0)}..{fmtUsd(sym.structure.volumeProfile.vah, 0)}]
+              {sym.structure.isSqueeze && (
+                <strong style={{ color: 'var(--ios-amber)', marginLeft: 6 }}>
+                  · SQUEEZE {(sym.structure.squeezeIntensity * 100).toFixed(0)}%
+                </strong>
+              )}
+              {sym.structure.sweep.direction !== 'None' && (
+                <strong
+                  style={{
+                    color:
+                      sym.structure.sweep.direction === 'BullishSweep'
+                        ? 'var(--ios-green)'
+                        : 'var(--ios-red)',
+                    marginLeft: 6,
+                  }}
+                >
+                  · {sym.structure.sweep.direction === 'BullishSweep' ? 'BULL SWEEP' : 'BEAR SWEEP'}
+                </strong>
+              )}
+            </span>
+          )}
         </div>
 
         {/* Veto reasons or Rationale */}
@@ -309,7 +363,13 @@ export const DecisionPaperPanel: React.FC<{ sym: SymbolAnalytics }> = ({ sym }) 
               }
             >
               <PlayCircle size={13} />
-              <span>Открыть Paper ($1,000)</span>
+              <span>
+                Открыть Paper (
+                {sym.positionPlan && sym.positionPlan.notionalUsd >= 50
+                  ? fmtUsd(sym.positionPlan.notionalUsd, 0)
+                  : '$1,000'}
+                )
+              </span>
             </button>
           </div>
 
@@ -400,7 +460,7 @@ export const DecisionPaperPanel: React.FC<{ sym: SymbolAnalytics }> = ({ sym }) 
               <div className="metric-tile">
                 <div style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>Просадка · Fee</div>
                 <div className="tabular" style={{ fontSize: 15, fontWeight: 800 }}>
-                  -{paper.maxDrawdownPct.toFixed(2)}%
+                  {paper.maxDrawdownPct > 0.005 ? `-${paper.maxDrawdownPct.toFixed(2)}%` : '0.00%'}
                 </div>
                 <div className="tabular" style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>
                   комиссии {fmtUsd(paper.totalFeesUsd)}

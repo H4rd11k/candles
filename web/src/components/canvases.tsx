@@ -1,5 +1,12 @@
 import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
-import type { Candle, FftBin, GarchConePoint, LiqCluster, OrderBookMetrics } from '../types/quant';
+import type {
+  Candle,
+  FftBin,
+  GarchConePoint,
+  LiqCluster,
+  OrderBookMetrics,
+  StructureMetrics,
+} from '../types/quant';
 import { fmtCompact, fmtSigned, fmtUsd } from '../utils/format';
 import { cancelSharedTween, startSharedTween, triggerHaptic } from '../utils/motion';
 
@@ -387,7 +394,8 @@ export const PriceConeCanvas: React.FC<{
   liqClusters: LiqCluster[];
   vwapSeries?: number[];
   showVwap?: boolean;
-}> = ({ symbol, candles, cone, liqClusters, vwapSeries = [], showVwap = true }) => {
+  structure?: StructureMetrics;
+}> = ({ symbol, candles, cone, liqClusters, vwapSeries = [], showVwap = true, structure }) => {
   const id = useId();
   const ref = useRef<HTMLCanvasElement | null>(null);
   const { envRef, tick: resizeTick } = useCanvasEnv(ref);
@@ -519,6 +527,34 @@ export const PriceConeCanvas: React.FC<{
         const bw = (vp[b] / maxVp) * (plotW * 0.22);
         const by = padT + plotH - (b + 1) * bucketH;
         ctx.fillRect(w - padR - bw, by + 1, bw, Math.max(2, bucketH - 2));
+      }
+
+      // Causal Volume Profile Value Area (VAH/VAL) & POC overlay (Module B StructureEngine)
+      if (structure && structure.volumeProfile.poc > 0) {
+        const { poc, vah, val } = structure.volumeProfile;
+        if (vah > val && vah >= curMinP && val <= curMaxP) {
+          const yTop = Math.max(padT, yOf(Math.min(curMaxP, vah)));
+          const yBot = Math.min(h - padB, yOf(Math.max(curMinP, val)));
+          if (yBot > yTop) {
+            ctx.fillStyle = pal.isDark
+              ? 'rgba(124, 122, 255, 0.06)'
+              : 'rgba(67, 56, 202, 0.05)';
+            ctx.fillRect(padL, yTop, plotW, yBot - yTop);
+          }
+        }
+        if (poc >= curMinP && poc <= curMaxP) {
+          const py = yOf(poc);
+          ctx.save();
+          ctx.strokeStyle = pal.isDark ? '#7c7aff' : '#4338ca';
+          ctx.globalAlpha = 0.72;
+          ctx.lineWidth = 1.25;
+          ctx.setLineDash([5, 4]);
+          ctx.beginPath();
+          ctx.moveTo(padL, py);
+          ctx.lineTo(w - padR, py);
+          ctx.stroke();
+          ctx.restore();
+        }
       }
 
       // Liquidation Magnet horizontal bands
@@ -707,7 +743,7 @@ export const PriceConeCanvas: React.FC<{
     }
 
     return () => cancelSharedTween(`price-${id}`);
-  }, [symbol, candles, cone, liqClusters, vwapSeries, showVwap, resizeTick, id, envRef, windowCount]);
+  }, [symbol, candles, cone, liqClusters, vwapSeries, showVwap, structure, resizeTick, id, envRef, windowCount]);
 
   const scrubBind = useCanvasScrub((localX, width, isTouch) => {
     const visible = visibleRef.current;

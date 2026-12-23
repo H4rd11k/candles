@@ -8,10 +8,12 @@ use crate::derivatives::DerivativesEngine;
 use crate::orderbook::L2OrderBook;
 use crate::orderflow::OrderFlowEngine;
 use crate::regime::RegimeEngine;
+use crate::sizer::{AssetSizerInput, ConvexQpSizer, PositionPlan, SizerConfig};
 use crate::statarb_risk::CrossRiskEngine;
+use crate::structure::{OrderFlowConfirmation, StructureEngine, StructureMetrics};
 use crate::types::{
     sanitize_finite, BookLevel, Candle, DecisionConfig, DerivativesTick, FeedMode,
-    MarketStatePayload, SymbolAnalytics, SymbolId, TradeTick,
+    MarketStatePayload, SymbolAnalytics, SymbolId, TradeAction, TradeTick,
 };
 
 #[derive(Debug, Clone)]
@@ -21,11 +23,13 @@ pub struct SymbolEngine {
     pub flow: OrderFlowEngine,
     pub regime: RegimeEngine,
     pub deriv: DerivativesEngine,
+    pub structure: StructureEngine,
     pub online_model: OnlineAdaptiveModel,
     pub decision_config: DecisionConfig,
     pub open_24h: f64,
     pub last_price: f64,
     last_online_obs_ms: u64,
+    last_structure_open_time: u64,
 }
 
 impl SymbolEngine {
@@ -36,17 +40,58 @@ impl SymbolEngine {
             flow: OrderFlowEngine::new(bucket_vol),
             regime: RegimeEngine::new(),
             deriv: DerivativesEngine::new(),
+            structure: StructureEngine::new(),
             online_model: OnlineAdaptiveModel::new(),
             decision_config: DecisionConfig::default(),
             open_24h: base_price,
             last_price: base_price,
             last_online_obs_ms: 0,
+            last_structure_open_time: 0,
         }
     }
 
     pub fn reset_online_model(&mut self) {
         self.online_model.reset();
         self.last_online_obs_ms = 0;
+    }
+
+    pub fn reset_structure(&mut self) {
+        self.structure.reset();
+        self.last_structure_open_time = 0;
+    }
+
+    /// Feeds ONLY newly closed 1-minute candles into StructureEngine (strict zero-repainting).
+    pub fn sync_structure_closed_candles(&mut self, timestamp_ms: u64) {
+        let len = self.regime.candles().len();
+        if len < 2 {
+            return;
+        }
+        let newest_closed_time = self.regime.candles()[len - 2].open_time;
+        if newest_closed_time <= self.last_structure_open_time {
+            return;
+        }
+        let regime_m = self.regime.metrics();
+        let flow_m = self.flow.metrics_at(timestamp_ms);
+        let sigma_h =
+            DecisionEngine::horizon_sigma_bps(&regime_m, self.decision_config.horizon_mins);
+        let garch_vol = regime_m.garch_sigma_pct;
+        let confirm = Some(OrderFlowConfirmation {
+            absorption_score: flow_m.absorption_score,
+            cvd_divergence_score: flow_m.cvd_divergence_score,
+        });
+
+        let to_push: Vec<Candle> = self
+            .regime
+            .candles()
+            .iter()
+            .take(len - 1)
+            .filter(|c| c.open_time > self.last_structure_open_time)
+            .copied()
+            .collect();
+        for c in to_push {
+            self.structure.push_candle(c, garch_vol, sigma_h, confirm);
+            self.last_structure_open_time = c.open_time;
+        }
     }
 
     /// Updates the regularized online ML calibrator at most once per minute (O(1) no-op otherwise).
@@ -122,6 +167,12 @@ impl SymbolEngine {
             0.0
         };
 
+        let structure_m = self
+            .structure
+            .last_metrics()
+            .cloned()
+            .unwrap_or_else(StructureMetrics::default);
+
         SymbolAnalytics {
             symbol: self.symbol,
             price,
@@ -139,6 +190,8 @@ impl SymbolEngine {
             attributions: attrs,
             alerts,
             decision,
+            position_plan: PositionPlan::default(),
+            structure: structure_m,
         }
     }
 }
@@ -193,6 +246,7 @@ impl MarketSimulator {
                 open_interest: 100_000.0 / (idx as f64 + 1.0),
                 timestamp_ms: now_ms,
             });
+            eng.sync_structure_closed_candles(now_ms);
         }
     }
 
@@ -322,10 +376,55 @@ impl MarketSimulator {
         let c3: Vec<Candle> = engines[3].regime.candles().iter().copied().collect();
         let cross_asset = CrossRiskEngine::compute_cross_asset(&[&c0, &c1, &c2, &c3]);
 
-        let symbols = engines
+        let mut symbols: Vec<SymbolAnalytics> = engines
             .iter()
             .map(|e| e.snapshot_analytics(now_ms))
             .collect();
+
+        // Joint 4-asset Convex QP (2-Block ADMM) Position Sizing using live correlation matrix
+        let active_profile = engines[0].decision_config.profile;
+        let sizer_cfg = SizerConfig::for_profile(active_profile, 10_000.0);
+        let sizer_inputs: Vec<AssetSizerInput> = symbols
+            .iter()
+            .map(|s| {
+                let d = &s.decision;
+                let direction = match d.action {
+                    TradeAction::Long => 1_i8,
+                    TradeAction::Short => -1_i8,
+                    TradeAction::NoTrade => 0_i8,
+                };
+                let (tp_bps, sl_bps) = if d.entry_price > 0.0 {
+                    (
+                        ((d.take_profit_price - d.entry_price).abs() / d.entry_price) * 10_000.0,
+                        ((d.stop_loss_price - d.entry_price).abs() / d.entry_price) * 10_000.0,
+                    )
+                } else {
+                    (0.0, 0.0)
+                };
+                // Scale 1-bar tail CVaR99 conservatively to horizon H via sqrt(H)
+                let horizon_cvar = sanitize_finite(
+                    s.tail_risk.cvar_99_pct * ((d.horizon_mins.max(1) as f64) / 15.0).sqrt(),
+                    2.0,
+                )
+                .max(0.5);
+                AssetSizerInput {
+                    direction,
+                    ev_gross_bps: d.expected_gross_bps.max(0.0),
+                    one_way_cost_bps: (d.cost.total_cost_bps * 0.5).max(0.0),
+                    p_win: d.p_win,
+                    tp_bps,
+                    sl_bps,
+                    horizon_sigma_bps: d.horizon_sigma_bps,
+                    cvar_99_horizon_pct: horizon_cvar,
+                    prev_weight: 0.0,
+                }
+            })
+            .collect();
+
+        let plans = ConvexQpSizer::solve(&sizer_cfg, &sizer_inputs, &cross_asset.correlation_matrix);
+        for (sym, plan) in symbols.iter_mut().zip(plans.into_iter()) {
+            sym.position_plan = plan;
+        }
 
         MarketStatePayload {
             mode,
