@@ -1,0 +1,71 @@
+{
+  "id": "/",
+  "name": "QuantPulse Institutional",
+  "short_name": "QuantPulse",
+  "description": "Институциональный крипто-анализатор: L2 микроструктура, VPIN, Hawkes, GARCH(1,1), HMM, StatArb и виджеты для Android / HyperOS",
+  "lang": "ru",
+  "dir": "ltr",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "display_override": ["standalone", "minimal-ui"],
+  "orientation": "any",
+  "background_color": "#06080D",
+  "theme_color": "#06080D",
+  "categories": ["finance", "utilities", "productivity"],
+  "launch_handler": {
+    "client_mode": ["focus-existing", "auto"]
+  },
+  "icons": [
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-maskable-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "/icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "BTC Микроструктура",
+      "short_name": "BTC Поток",
+      "url": "/?tab=microstructure&symbol=BTCUSDT",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "Квант-режимы",
+      "short_name": "Режимы",
+      "url": "/?tab=regime&symbol=BTCUSDT",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "СтатАрб и Риск",
+      "short_name": "СтатАрб",
+      "url": "/?tab=statarb",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "Live Виджет",
+      "short_name": "Виджет",
+      "url": "/widget?symbol=BTCUSDT&kind=regime&size=medium",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    }
+  ]
+}

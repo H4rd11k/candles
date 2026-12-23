@@ -1,0 +1,498 @@
+import React, { useEffect, useState } from 'react';
+import {
+  Bot,
+  Check,
+  Copy,
+  PlayCircle,
+  RotateCcw,
+  ShieldAlert,
+  Target,
+  Wallet,
+  XCircle,
+} from 'lucide-react';
+import type {
+  ExecutionProfile,
+  PaperLedgerSnapshot,
+  SymbolAnalytics,
+} from '../types/quant';
+import { fmtSigned, fmtUsd } from '../utils/format';
+import { AnimatedNumber } from './AnimatedNumber';
+
+const PROFILE_OPTIONS: { value: ExecutionProfile; label: string }[] = [
+  { value: 'BybitPerp', label: 'Bybit Perp (5.5 bps · L/S)' },
+  { value: 'OkxSwap', label: 'OKX Swap (5.0 bps · L/S)' },
+  { value: 'BinanceSpot', label: 'Binance Spot (10 bps · Long)' },
+  { value: 'TelegramWalletSpot', label: 'TG Wallet (80 bps · Long)' },
+];
+
+export const DecisionPaperPanel: React.FC<{ sym: SymbolAnalytics }> = ({ sym }) => {
+  const d = sym.decision;
+  const [paper, setPaper] = useState<PaperLedgerSnapshot | null>(null);
+  const [copied, setCopied] = useState(false);
+  const [actionMsg, setActionMsg] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    const poll = () => {
+      fetch('/api/v1/paper')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data: PaperLedgerSnapshot | null) => {
+          if (alive && data) setPaper(data);
+        })
+        .catch(() => {});
+    };
+    poll();
+    const id = window.setInterval(poll, 1500);
+    return () => {
+      alive = false;
+      window.clearInterval(id);
+    };
+  }, []);
+
+  if (!d) return null;
+
+  async function handleProfileChange(profile: ExecutionProfile) {
+    setActionMsg(null);
+    await fetch('/api/v1/decision/profile', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ profile }),
+    }).catch(() => {});
+  }
+
+  async function handleCopyPlan() {
+    const sideRu = d.action === 'Long' ? 'LONG' : d.action === 'Short' ? 'SHORT' : 'NO TRADE';
+    const text =
+      `${sym.symbol} ${sideRu} (${d.profile}, ${d.horizonMins}m)\n` +
+      `Entry: ${fmtUsd(d.entryPrice)} | SL: ${fmtUsd(d.stopLossPrice)} | TP: ${fmtUsd(d.takeProfitPrice)}\n` +
+      `P(win): ${(d.pWin * 100).toFixed(1)}% | R:R: ${d.rewardRiskRatio.toFixed(2)} | EV_net: ${fmtSigned(d.evNetBps, 1)} bps (Costs: ${d.cost.totalCostBps.toFixed(1)} bps)`;
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    } catch {
+      setActionMsg('Буфер обмена недоступен');
+    }
+  }
+
+  async function handleOpenPaper() {
+    setBusy(true);
+    setActionMsg(null);
+    try {
+      const res = await fetch('/api/v1/paper/open', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ symbol: sym.symbol }),
+      });
+      const json = await res.json();
+      if (res.ok) {
+        setPaper(json);
+        setActionMsg(`Открыта Paper-позиция ${sym.symbol.replace('USDT', '')} (${d.action})`);
+      } else {
+        setActionMsg(json.error ?? 'Вход отклонен');
+      }
+    } catch {
+      setActionMsg('Ошибка сети при открытии Paper-сделки');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleClosePaper(id: number) {
+    try {
+      const res = await fetch('/api/v1/paper/close', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id }),
+      });
+      if (res.ok) setPaper(await res.json());
+    } catch {
+      // ignore
+    }
+  }
+
+  async function handleToggleAuto() {
+    if (!paper) return;
+    try {
+      const res = await fetch('/api/v1/paper/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ autoTrade: !paper.autoTrade }),
+      });
+      if (res.ok) setPaper(await res.json());
+    } catch {
+      // ignore
+    }
+  }
+
+  async function handleResetPaper() {
+    try {
+      const res = await fetch('/api/v1/paper/reset', { method: 'POST' });
+      if (res.ok) {
+        setPaper(await res.json());
+        setActionMsg('Виртуальный депозит сброшен до $10,000');
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  const verdictStyle =
+    d.action === 'Long'
+      ? { bg: 'rgba(21, 128, 61, 0.18)', color: 'var(--ios-green)', label: 'LONG · ВХОД РАЗРЕШЁН' }
+      : d.action === 'Short'
+      ? { bg: 'rgba(220, 38, 38, 0.18)', color: 'var(--ios-red)', label: 'SHORT · ВХОД РАЗРЕШЁН' }
+      : { bg: 'rgba(180, 83, 9, 0.16)', color: 'var(--ios-amber)', label: 'ВНЕ РЫНКА (NO TRADE)' };
+
+  const totalPnl = paper ? paper.realizedPnlUsd + paper.unrealizedPnlUsd : 0;
+
+  return (
+    <>
+      {/* 1. Action Engine & Fee-Aware EV_net Card */}
+      <section className="glass-card col-7">
+        <div
+          style={{
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8,
+            marginBottom: 10,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <Target size={16} color="var(--ios-blue)" />
+            <h2 style={{ margin: 0, fontSize: 15 }}>Центр Решений (EV_net & Veto)</h2>
+            <span
+              style={{
+                fontSize: 11,
+                fontWeight: 800,
+                padding: '3px 10px',
+                borderRadius: 999,
+                background: verdictStyle.bg,
+                color: verdictStyle.color,
+                letterSpacing: '0.01em',
+              }}
+            >
+              {verdictStyle.label}
+            </span>
+          </div>
+
+          <select
+            aria-label="Профиль площадки исполнения"
+            value={d.profile}
+            onChange={(e) => handleProfileChange(e.target.value as ExecutionProfile)}
+            className="mode-select"
+          >
+            {PROFILE_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        {/* Core EV & Geometry Strip */}
+        <div className="metric-row-4" style={{ marginBottom: 10 }}>
+          <div className="metric-tile">
+            <div style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>Чистый EV_net ({d.horizonMins}м)</div>
+            <div
+              style={{
+                fontSize: 17,
+                fontWeight: 800,
+                color: d.evNetBps >= 5 ? 'var(--ios-green)' : d.evNetBps >= 0 ? 'var(--ios-amber)' : 'var(--ios-red)',
+              }}
+            >
+              <AnimatedNumber
+                value={d.evNetBps}
+                format={(v) => `${fmtSigned(v, 1)} bps`}
+                resetKey={`${sym.symbol}-${d.profile}`}
+              />
+            </div>
+            <div className="tabular" style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>
+              брутто {fmtSigned(d.expectedGrossBps, 1)} bps
+            </div>
+          </div>
+
+          <div className="metric-tile">
+            <div style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>Издержки (Раунд-трип)</div>
+            <div className="tabular" style={{ fontSize: 17, fontWeight: 800 }}>
+              {d.cost.totalCostBps.toFixed(1)} bps
+            </div>
+            <div className="tabular" style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>
+              fee {d.cost.feeBps.toFixed(0)} · spr {d.cost.spreadBps.toFixed(1)} · λ {d.cost.impactBps.toFixed(1)}
+            </div>
+          </div>
+
+          <div className="metric-tile">
+            <div style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>P(win) · R:R</div>
+            <div className="tabular" style={{ fontSize: 17, fontWeight: 800, color: 'var(--ios-cyan)' }}>
+              {(d.pWin * 100).toFixed(1)}% · {d.rewardRiskRatio.toFixed(2)}
+            </div>
+            <div className="tabular" style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>
+              1σ({d.horizonMins}м) = {d.horizonSigmaBps.toFixed(1)} bps
+            </div>
+          </div>
+
+          <div className="metric-tile">
+            <div style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>Вход / SL / TP</div>
+            <div className="tabular" style={{ fontSize: 12.5, fontWeight: 800, lineHeight: 1.35 }}>
+              <div>{fmtUsd(d.entryPrice)}</div>
+              <div style={{ fontSize: 10.5, fontWeight: 600 }}>
+                <span style={{ color: 'var(--ios-red)' }}>SL {fmtUsd(d.stopLossPrice)}</span> ·{' '}
+                <span style={{ color: 'var(--ios-green)' }}>TP {fmtUsd(d.takeProfitPrice)}</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Veto reasons or Rationale */}
+        {d.vetoReasons.length > 0 ? (
+          <div
+            className="alert-pill-card"
+            style={{
+              background: 'rgba(180, 83, 9, 0.12)',
+              border: '0.5px solid rgba(180, 83, 9, 0.28)',
+              marginBottom: 10,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 700, marginBottom: 4 }}>
+              <ShieldAlert size={14} color="var(--ios-amber)" />
+              <span>Причины блокировки входа (Veto Gates):</span>
+            </div>
+            <ul style={{ margin: 0, paddingLeft: 16, fontSize: 11.5, color: 'var(--text-secondary)', lineHeight: 1.45 }}>
+              {d.vetoReasons.map((r, i) => (
+                <li key={i}>{r}</li>
+              ))}
+            </ul>
+          </div>
+        ) : (
+          <div
+            className="alert-pill-card"
+            style={{
+              background: 'rgba(21, 128, 61, 0.10)',
+              border: '0.5px solid rgba(21, 128, 61, 0.25)',
+              marginBottom: 10,
+              fontSize: 11.5,
+              lineHeight: 1.45,
+            }}
+          >
+            {d.rationale.join(' · ')}
+          </div>
+        )}
+
+        {/* Action buttons & Online ML status */}
+        <div
+          style={{
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8,
+          }}
+        >
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+            <button type="button" className="pill-btn" onClick={handleCopyPlan}>
+              {copied ? <Check size={13} color="var(--ios-green)" /> : <Copy size={13} />}
+              <span>{copied ? 'План скопирован' : 'Копировать план'}</span>
+            </button>
+            <button
+              type="button"
+              className="pill-btn primary"
+              disabled={d.action === 'NoTrade' || busy}
+              onClick={handleOpenPaper}
+              title={
+                d.action === 'NoTrade'
+                  ? 'Заблокировано Veto-фильтрами: дождитесь положительного EV_net'
+                  : 'Открыть виртуальную Paper-сделку на $1,000'
+              }
+            >
+              <PlayCircle size={13} />
+              <span>Открыть Paper ($1,000)</span>
+            </button>
+          </div>
+
+          <div className="tabular" style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>
+            ML: <strong>{d.modelName}</strong> · окон: {d.onlineSamples} · Brier {d.onlineBrier.toFixed(3)} · веса [
+            {d.onlineWeights.map((w) => (w * 100).toFixed(0)).join('/')}%]
+          </div>
+        </div>
+
+        {actionMsg && (
+          <div style={{ marginTop: 8, fontSize: 11.5, color: 'var(--ios-cyan)', fontWeight: 600 }}>
+            {actionMsg}
+          </div>
+        )}
+      </section>
+
+      {/* 2. Server-Side Paper Trading Ledger Card */}
+      <section className="glass-card col-5">
+        <div
+          style={{
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 6,
+            marginBottom: 10,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+            <Wallet size={16} color="var(--ios-green)" />
+            <h2 style={{ margin: 0, fontSize: 15 }}>Paper Trading ($10k)</h2>
+          </div>
+
+          <div style={{ display: 'flex', gap: 6 }}>
+            <button
+              type="button"
+              className={`pill-btn ${paper?.autoTrade ? 'primary' : ''}`}
+              onClick={handleToggleAuto}
+              title="Автоматически открывать Paper-сделки при прохождении всех Veto-фильтров"
+            >
+              <Bot size={13} />
+              <span>{paper?.autoTrade ? 'Авто ВКЛ' : 'Авто ВЫКЛ'}</span>
+            </button>
+            <button
+              type="button"
+              className="pill-btn"
+              onClick={handleResetPaper}
+              aria-label="Сбросить Paper депозит"
+              title="Сбросить Paper-депозит до $10,000"
+            >
+              <RotateCcw size={13} />
+            </button>
+          </div>
+        </div>
+
+        {!paper ? (
+          <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>Загрузка Paper-портфеля…</div>
+        ) : (
+          <>
+            <div className="metric-row-3" style={{ marginBottom: 10 }}>
+              <div className="metric-tile">
+                <div style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>Эквити</div>
+                <div style={{ fontSize: 15, fontWeight: 800 }}>
+                  <AnimatedNumber value={paper.equityUsd} format={(v) => fmtUsd(v)} />
+                </div>
+                <div
+                  className="tabular"
+                  style={{
+                    fontSize: 10.5,
+                    fontWeight: 700,
+                    color: totalPnl >= 0 ? 'var(--ios-green)' : 'var(--ios-red)',
+                  }}
+                >
+                  {fmtSigned(totalPnl, 2)}$
+                </div>
+              </div>
+
+              <div className="metric-tile">
+                <div style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>WinRate · PF</div>
+                <div className="tabular" style={{ fontSize: 15, fontWeight: 800 }}>
+                  {paper.winRatePct.toFixed(0)}% · {paper.profitFactor.toFixed(2)}
+                </div>
+                <div className="tabular" style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>
+                  W {paper.winCount} / L {paper.lossCount}
+                </div>
+              </div>
+
+              <div className="metric-tile">
+                <div style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>Просадка · Fee</div>
+                <div className="tabular" style={{ fontSize: 15, fontWeight: 800 }}>
+                  -{paper.maxDrawdownPct.toFixed(2)}%
+                </div>
+                <div className="tabular" style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>
+                  комиссии {fmtUsd(paper.totalFeesUsd)}
+                </div>
+              </div>
+            </div>
+
+            {/* Open Paper Positions */}
+            {paper.openPositions.length > 0 ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 8 }}>
+                {paper.openPositions.map((pos) => (
+                  <div
+                    key={pos.id}
+                    className="metric-tile tabular"
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                      fontSize: 11.5,
+                      padding: '7px 10px',
+                    }}
+                  >
+                    <div>
+                      <strong style={{ color: pos.side === 'Long' ? 'var(--ios-green)' : 'var(--ios-red)' }}>
+                        {pos.side === 'Long' ? 'LONG' : 'SHORT'} {pos.symbol.replace('USDT', '')}
+                      </strong>{' '}
+                      @ {fmtUsd(pos.entryPrice)}
+                      <div style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>
+                        SL {fmtUsd(pos.stopLossPrice)} · TP {fmtUsd(pos.takeProfitPrice)}
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <span
+                        style={{
+                          fontWeight: 800,
+                          color: pos.unrealizedPnlUsd >= 0 ? 'var(--ios-green)' : 'var(--ios-red)',
+                        }}
+                      >
+                        {fmtSigned(pos.unrealizedPnlUsd, 2)}$ ({fmtSigned(pos.unrealizedPnlBps, 0)} bps)
+                      </span>
+                      <button
+                        type="button"
+                        className="pill-btn danger"
+                        style={{ padding: '4px 7px' }}
+                        onClick={() => handleClosePaper(pos.id)}
+                        aria-label="Закрыть позицию"
+                      >
+                        <XCircle size={12} />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginBottom: 8 }}>
+                Нет открытых Paper-позиций. Включите «Авто» или откройте вручную при сигнале.
+              </div>
+            )}
+
+            {/* Recent Closed Trades */}
+            {paper.closedTrades.length > 0 && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <div style={{ fontSize: 10.5, fontWeight: 700, color: 'var(--text-secondary)' }}>
+                  ПОСЛЕДНИЕ ЗАКРЫТЫЕ ({paper.closedTrades.length})
+                </div>
+                {paper.closedTrades.slice(0, 3).map((tr) => (
+                  <div
+                    key={tr.id}
+                    className="tabular"
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      fontSize: 11,
+                      padding: '4px 8px',
+                      borderRadius: 8,
+                      background: 'rgba(120,130,150,0.08)',
+                    }}
+                  >
+                    <span>
+                      {tr.symbol.replace('USDT', '')} {tr.side} · <strong>{tr.exitReason}</strong>
+                    </span>
+                    <span style={{ fontWeight: 700, color: tr.netPnlUsd >= 0 ? 'var(--ios-green)' : 'var(--ios-red)' }}>
+                      {fmtSigned(tr.netPnlUsd, 2)}$ ({fmtSigned(tr.netPnlBps, 1)} bps)
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </>
+        )}
+      </section>
+    </>
+  );
+};

@@ -1,0 +1,19 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Frontend dependencies & production bundle
+/web/node_modules/
+/web/dist/
+
+# Local runtime data, passkey store, encrypted vaults & archives
+/.data/
+/data/
+*.qpvault.json
+*.zip
+
+# Environment & logs
+.env
+.env.*
+*.log
+.DS_Store
