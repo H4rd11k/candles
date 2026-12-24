@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Globe, Search, Sparkles, X } from 'lucide-react';
-import type { InstrumentKey, InstrumentMeta } from '../types/quant';
+import type { InstrumentKey, InstrumentMeta, VenueId } from '../types/quant';
 import { closeTopLayerDialog, triggerHaptic } from '../utils/motion';
 
 interface Props {
@@ -10,14 +10,23 @@ interface Props {
   onClearDynamic: () => void;
 }
 
-const POPULAR_PICKS = [
-  'SUI-USDT',
-  'DOGE-USDT',
-  'XRP-USDT',
-  'ARB-USDT',
-  '1000PEPE-USDT',
-  'LINK-USDT',
-  'AVAX-USDT',
+type VenueFilter = 'ALL' | 'BybitLinear' | 'OkxSwap';
+
+const VENUE_FILTERS: { id: VenueFilter; label: string }[] = [
+  { id: 'ALL', label: 'Все биржи' },
+  { id: 'BybitLinear', label: 'Bybit Perp' },
+  { id: 'OkxSwap', label: 'OKX Swap' },
+];
+
+const POPULAR_PICKS: { symbol: string; venue?: VenueId; label: string }[] = [
+  { symbol: 'SUI-USDT', venue: 'BybitLinear', label: 'SUI · BYBIT' },
+  { symbol: 'NOT-USDT', venue: 'OkxSwap', label: 'NOT · OKX' },
+  { symbol: 'DOGE-USDT', label: 'DOGE' },
+  { symbol: 'XRP-USDT', label: 'XRP' },
+  { symbol: 'ARB-USDT', label: 'ARB' },
+  { symbol: '1000PEPE-USDT', label: '1000PEPE' },
+  { symbol: 'LINK-USDT', label: 'LINK' },
+  { symbol: 'AVAX-USDT', label: 'AVAX' },
 ];
 
 export const AssetSearchSheet: React.FC<Props> = ({
@@ -27,6 +36,7 @@ export const AssetSearchSheet: React.FC<Props> = ({
   onClearDynamic,
 }) => {
   const [query, setQuery] = useState('');
+  const [venueFilter, setVenueFilter] = useState<VenueFilter>('ALL');
   const [items, setItems] = useState<InstrumentMeta[]>([]);
   const [loading, setLoading] = useState(false);
 
@@ -46,7 +56,8 @@ export const AssetSearchSheet: React.FC<Props> = ({
     const timer = window.setTimeout(() => {
       setLoading(true);
       const q = encodeURIComponent(query.trim());
-      fetch(`/api/v1/instruments?q=${q}&venue=BybitLinear&limit=40`)
+      const venueParam = venueFilter === 'ALL' ? '' : `&venue=${venueFilter}`;
+      fetch(`/api/v1/instruments?q=${q}${venueParam}&limit=40`)
         .then((r) => (r.ok ? r.json() : []))
         .then((list: InstrumentMeta[]) => {
           if (alive) setItems(list);
@@ -60,7 +71,7 @@ export const AssetSearchSheet: React.FC<Props> = ({
       alive = false;
       window.clearTimeout(timer);
     };
-  }, [query]);
+  }, [query, venueFilter]);
 
   function pick(meta: InstrumentMeta) {
     triggerHaptic('selection');
@@ -68,17 +79,24 @@ export const AssetSearchSheet: React.FC<Props> = ({
     void closeTopLayerDialog(dialogRef.current);
   }
 
-  function pickQuickSymbol(sym: string) {
-    const found = items.find((m) => m.key.symbol === sym);
+  function pickQuickSymbol(sym: string, preferredVenue?: VenueId) {
+    const found = items.find(
+      (m) => m.key.symbol === sym && (!preferredVenue || m.key.venue === preferredVenue)
+    );
     if (found) {
       pick(found);
       return;
     }
+    const targetVenue = preferredVenue ?? (venueFilter === 'ALL' ? undefined : venueFilter);
     setQuery(sym.replace('-USDT', ''));
-    fetch(`/api/v1/instruments?q=${encodeURIComponent(sym)}&venue=BybitLinear&limit=5`)
+    const venueParam = targetVenue ? `&venue=${targetVenue}` : '';
+    fetch(`/api/v1/instruments?q=${encodeURIComponent(sym)}${venueParam}&limit=10`)
       .then((r) => (r.ok ? r.json() : []))
       .then((list: InstrumentMeta[]) => {
-        const match = list.find((m) => m.key.symbol === sym) ?? list[0];
+        const match =
+          list.find((m) => m.key.symbol === sym && (!targetVenue || m.key.venue === targetVenue)) ??
+          list.find((m) => m.key.symbol === sym) ??
+          list[0];
         if (match) pick(match);
       })
       .catch(() => {});
@@ -95,10 +113,10 @@ export const AssetSearchSheet: React.FC<Props> = ({
           <Globe size={19} color="var(--ios-cyan)" />
           <div>
             <h1 id="asset-search-title" style={{ margin: 0, fontSize: 17 }}>
-              Мультиактивный поиск (Bybit v5)
+              Мультиактивный поиск (Bybit &amp; OKX)
             </h1>
             <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-              Полный каталог USDT-фьючерсов · L2 стакан, сделки, OI и фандинг
+              Каталог USDT-фьючерсов Bybit Linear + OKX Swap · L2 стакан, сделки, OI и фандинг
             </div>
           </div>
         </div>
@@ -137,20 +155,41 @@ export const AssetSearchSheet: React.FC<Props> = ({
         />
       </div>
 
+      {/* Venue Filter Chips */}
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 10 }} role="group" aria-label="Фильтр биржи">
+        {VENUE_FILTERS.map((vf) => (
+          <button
+            key={vf.id}
+            type="button"
+            className={`pill-btn ${venueFilter === vf.id ? 'primary' : ''}`}
+            aria-pressed={venueFilter === vf.id}
+            style={{ padding: '4px 10px', fontSize: 11.5 }}
+            onClick={() => {
+              triggerHaptic('selection');
+              setVenueFilter(vf.id);
+            }}
+          >
+            {vf.label}
+          </button>
+        ))}
+      </div>
+
       {/* Popular 1-tap Altcoin Chips */}
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 12 }}>
-        {POPULAR_PICKS.map((sym) => {
-          const active = activeDynamicKey?.symbol === sym;
+        {POPULAR_PICKS.map((p) => {
+          const active =
+            activeDynamicKey?.symbol === p.symbol &&
+            (!p.venue || activeDynamicKey?.venue === p.venue);
           return (
             <button
-              key={sym}
+              key={`${p.venue ?? 'any'}-${p.symbol}`}
               type="button"
               className={`pill-btn ${active ? 'primary' : ''}`}
               style={{ padding: '4px 10px', fontSize: 11.5 }}
-              onClick={() => pickQuickSymbol(sym)}
+              onClick={() => pickQuickSymbol(p.symbol, p.venue)}
             >
               <Sparkles size={11} />
-              <span>{sym.replace('-USDT', '')}</span>
+              <span>{p.label}</span>
             </button>
           );
         })}
@@ -182,7 +221,7 @@ export const AssetSearchSheet: React.FC<Props> = ({
       >
         {loading && items.length === 0 ? (
           <div style={{ fontSize: 12, color: 'var(--text-secondary)', padding: 12, textAlign: 'center' }}>
-            Загрузка каталога Bybit v5…
+            Загрузка каталога Bybit v5 и OKX Swap…
           </div>
         ) : items.length === 0 ? (
           <div style={{ fontSize: 12, color: 'var(--text-secondary)', padding: 12, textAlign: 'center' }}>
@@ -227,7 +266,11 @@ export const AssetSearchSheet: React.FC<Props> = ({
                         color: 'var(--ios-cyan)',
                       }}
                     >
-                      BYBIT PERP
+                      {meta.key.venue === 'BybitLinear'
+                        ? 'BYBIT PERP'
+                        : meta.key.venue === 'OkxSwap'
+                        ? 'OKX SWAP'
+                        : meta.key.venue}
                     </span>
                   </div>
                   <div className="tabular" style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2 }}>

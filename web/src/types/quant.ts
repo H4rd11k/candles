@@ -205,7 +205,8 @@ export interface TradeDecision {
 
 export interface PaperPosition {
   id: number;
-  symbol: SymbolCode;
+  symbol: string;
+  venue?: VenueId;
   side: TradeAction;
   notionalUsd: number;
   qty: number;
@@ -223,7 +224,8 @@ export interface PaperPosition {
 
 export interface ClosedPaperTrade {
   id: number;
-  symbol: SymbolCode;
+  symbol: string;
+  venue?: VenueId;
   side: TradeAction;
   notionalUsd: number;
   entryPrice: number;
@@ -354,6 +356,7 @@ export interface InstrumentAnalytics {
 
 export interface SymbolAnalytics {
   symbol: string;
+  venue?: VenueId;
   venueLabel?: string;
   pricePrecision?: number;
   price: number;

@@ -14,8 +14,9 @@ import type {
   ExecutionProfile,
   PaperLedgerSnapshot,
   SymbolAnalytics,
+  VenueId,
 } from '../types/quant';
-import { fmtPrice, fmtSigned, fmtUsd, shortSymbolName } from '../utils/format';
+import { fmtPrice, fmtSigned, fmtUsd, priceDecimals, shortSymbolName } from '../utils/format';
 import { AnimatedNumber } from './AnimatedNumber';
 
 const PROFILE_OPTIONS: { value: ExecutionProfile; label: string }[] = [
@@ -27,6 +28,16 @@ const PROFILE_OPTIONS: { value: ExecutionProfile; label: string }[] = [
 
 const fmtEvNetBps = (v: number) => `${fmtSigned(v, 1)} bps`;
 const fmtUsdDefault = (v: number) => fmtUsd(v);
+
+function venueShortBadge(venue?: VenueId): string | null {
+  if (!venue || venue === 'BinanceSpot') return null;
+  if (venue === 'BybitLinear') return 'BYBIT';
+  if (venue === 'OkxSwap') return 'OKX';
+  if (venue === 'BybitSpot') return 'BYBIT SPOT';
+  if (venue === 'BinancePerp') return 'BINANCE PERP';
+  if (venue === 'TonDex') return 'TON DEX';
+  return venue;
+}
 
 function extractPaperSnapshot(payload: unknown): PaperLedgerSnapshot | null {
   if (!payload || typeof payload !== 'object') return null;
@@ -73,7 +84,7 @@ export const DecisionPaperPanel: React.FC<{ sym: SymbolAnalytics }> = React.memo
 
   if (!d) return null;
 
-  const isPaperSupported = !sym.venueLabel;
+  const isPaperSupported = sym.venue !== 'TonDex';
 
   async function handleProfileChange(profile: ExecutionProfile) {
     setActionMsg(null);
@@ -110,7 +121,9 @@ export const DecisionPaperPanel: React.FC<{ sym: SymbolAnalytics }> = React.memo
       const res = await fetch('/api/v1/paper/open', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ symbol: sym.symbol }),
+        body: JSON.stringify(
+          sym.venue ? { symbol: sym.symbol, venue: sym.venue } : { symbol: sym.symbol }
+        ),
       });
       const json: Record<string, unknown> | null = await res.json().catch(() => null);
       if (res.ok) {
@@ -260,6 +273,10 @@ export const DecisionPaperPanel: React.FC<{ sym: SymbolAnalytics }> = React.memo
             <div className="tabular" style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>
               fee {d.cost.feeBps.toFixed(0)} · spr {d.cost.spreadBps.toFixed(1)} · λ {d.cost.impactBps.toFixed(1)}
             </div>
+            <div className="tabular" style={{ fontSize: 10, color: 'var(--ios-cyan)', marginTop: 2 }}>
+              BE ≥ {d.cost.totalCostBps.toFixed(1)} bps ·{' '}
+              {d.profile === 'TelegramWalletSpot' ? 'Swap' : 'Taker (Maker ≤ 4 bps)'}
+            </div>
           </div>
 
           <div className="metric-tile">
@@ -391,7 +408,7 @@ export const DecisionPaperPanel: React.FC<{ sym: SymbolAnalytics }> = React.memo
               onClick={handleOpenPaper}
               title={
                 !isPaperSupported
-                  ? 'Paper-портфель пока привязан к 4 базовым парам Binance. Используйте «Копировать план» для Bybit / TG Wallet.'
+                  ? 'Paper-портфель не поддерживается для TON DEX. Используйте «Копировать план».'
                   : d.action === 'NoTrade'
                   ? 'Заблокировано Veto-фильтрами: дождитесь положительного EV_net'
                   : 'Открыть виртуальную Paper-сделку'
@@ -506,49 +523,70 @@ export const DecisionPaperPanel: React.FC<{ sym: SymbolAnalytics }> = React.memo
             {/* Open Paper Positions */}
             {paper.openPositions.length > 0 ? (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 8 }}>
-                {paper.openPositions.map((pos) => (
-                  <div
-                    key={pos.id}
-                    className="metric-tile tabular"
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: 8,
-                      fontSize: 11.5,
-                      padding: '7px 10px',
-                    }}
-                  >
-                    <div>
-                      <strong style={{ color: pos.side === 'Long' ? 'var(--ios-green)' : 'var(--ios-red)' }}>
-                        {pos.side === 'Long' ? 'LONG' : 'SHORT'} {pos.symbol.replace('USDT', '')}
-                      </strong>{' '}
-                      @ {fmtUsd(pos.entryPrice)}
-                      <div style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>
-                        SL {fmtUsd(pos.stopLossPrice)} · TP {fmtUsd(pos.takeProfitPrice)}
+                {paper.openPositions.map((pos) => {
+                  const vBadge = venueShortBadge(pos.venue);
+                  const entryDigits = priceDecimals(pos.entryPrice);
+                  return (
+                    <div
+                      key={pos.id}
+                      className="metric-tile tabular"
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        fontSize: 11.5,
+                        padding: '7px 10px',
+                      }}
+                    >
+                      <div>
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                          <strong style={{ color: pos.side === 'Long' ? 'var(--ios-green)' : 'var(--ios-red)' }}>
+                            {pos.side === 'Long' ? 'LONG' : 'SHORT'} {shortSymbolName(pos.symbol)}
+                          </strong>
+                          {vBadge && (
+                            <span
+                              style={{
+                                fontSize: 9.5,
+                                fontWeight: 800,
+                                padding: '1px 5px',
+                                borderRadius: 999,
+                                background: 'rgba(10, 132, 255, 0.16)',
+                                color: 'var(--ios-cyan)',
+                              }}
+                            >
+                              {vBadge}
+                            </span>
+                          )}
+                          <span>@ {fmtPrice(pos.entryPrice, entryDigits)}</span>
+                        </span>
+                        <div style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>
+                          SL {fmtPrice(pos.stopLossPrice, priceDecimals(pos.stopLossPrice))} · TP{' '}
+                          {fmtPrice(pos.takeProfitPrice, priceDecimals(pos.takeProfitPrice))}
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <span
+                          style={{
+                            fontWeight: 800,
+                            color: pos.unrealizedPnlUsd >= 0 ? 'var(--ios-green)' : 'var(--ios-red)',
+                          }}
+                        >
+                          {fmtSigned(pos.unrealizedPnlUsd, 2)}$ ({fmtSigned(pos.unrealizedPnlBps, 0)} bps)
+                        </span>
+                        <button
+                          type="button"
+                          className="pill-btn danger"
+                          style={{ padding: '4px 7px' }}
+                          onClick={() => handleClosePaper(pos.id)}
+                          aria-label="Закрыть позицию"
+                        >
+                          <XCircle size={12} />
+                        </button>
                       </div>
                     </div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                      <span
-                        style={{
-                          fontWeight: 800,
-                          color: pos.unrealizedPnlUsd >= 0 ? 'var(--ios-green)' : 'var(--ios-red)',
-                        }}
-                      >
-                        {fmtSigned(pos.unrealizedPnlUsd, 2)}$ ({fmtSigned(pos.unrealizedPnlBps, 0)} bps)
-                      </span>
-                      <button
-                        type="button"
-                        className="pill-btn danger"
-                        style={{ padding: '4px 7px' }}
-                        onClick={() => handleClosePaper(pos.id)}
-                        aria-label="Закрыть позицию"
-                      >
-                        <XCircle size={12} />
-                      </button>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             ) : (
               <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginBottom: 8 }}>
@@ -562,27 +600,51 @@ export const DecisionPaperPanel: React.FC<{ sym: SymbolAnalytics }> = React.memo
                 <div style={{ fontSize: 10.5, fontWeight: 700, color: 'var(--text-secondary)' }}>
                   ПОСЛЕДНИЕ ЗАКРЫТЫЕ ({paper.closedTrades.length})
                 </div>
-                {paper.closedTrades.slice(0, 3).map((tr) => (
-                  <div
-                    key={tr.id}
-                    className="tabular"
-                    style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      fontSize: 11,
-                      padding: '4px 8px',
-                      borderRadius: 8,
-                      background: 'rgba(120,130,150,0.08)',
-                    }}
-                  >
-                    <span>
-                      {tr.symbol.replace('USDT', '')} {tr.side} · <strong>{tr.exitReason}</strong>
-                    </span>
-                    <span style={{ fontWeight: 700, color: tr.netPnlUsd >= 0 ? 'var(--ios-green)' : 'var(--ios-red)' }}>
-                      {fmtSigned(tr.netPnlUsd, 2)}$ ({fmtSigned(tr.netPnlBps, 1)} bps)
-                    </span>
-                  </div>
-                ))}
+                {paper.closedTrades.slice(0, 3).map((tr) => {
+                  const vBadge = venueShortBadge(tr.venue);
+                  return (
+                    <div
+                      key={tr.id}
+                      className="tabular"
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: 6,
+                        fontSize: 11,
+                        padding: '4px 8px',
+                        borderRadius: 8,
+                        background: 'rgba(120,130,150,0.08)',
+                      }}
+                    >
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' }}>
+                        <span>
+                          {shortSymbolName(tr.symbol)} {tr.side}
+                        </span>
+                        {vBadge && (
+                          <span
+                            style={{
+                              fontSize: 9,
+                              fontWeight: 800,
+                              padding: '1px 5px',
+                              borderRadius: 999,
+                              background: 'rgba(10, 132, 255, 0.16)',
+                              color: 'var(--ios-cyan)',
+                            }}
+                          >
+                            {vBadge}
+                          </span>
+                        )}
+                        <span>
+                          · <strong>{tr.exitReason}</strong>
+                        </span>
+                      </span>
+                      <span style={{ fontWeight: 700, color: tr.netPnlUsd >= 0 ? 'var(--ios-green)' : 'var(--ios-red)' }}>
+                        {fmtSigned(tr.netPnlUsd, 2)}$ ({fmtSigned(tr.netPnlBps, 1)} bps)
+                      </span>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </>

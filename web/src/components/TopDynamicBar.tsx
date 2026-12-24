@@ -209,7 +209,7 @@ export const TopDynamicBar: React.FC<Props> = React.memo(({
       </div>
 
       <div className="bar-actions">
-        {/* Multi-Venue Bybit v5 Search Button (240+ coins: TON, SUI, DOGE, PEPE...) */}
+        {/* Multi-Venue Search Button (Bybit v5 Linear + OKX v5 Swap) */}
         <button
           type="button"
           className={`pill-btn ${activeDynamicKey ? 'primary' : ''}`}
@@ -217,12 +217,20 @@ export const TopDynamicBar: React.FC<Props> = React.memo(({
             triggerHaptic('light');
             onOpenSearch();
           }}
-          aria-label="Поиск монет Bybit v5"
-          title="Поиск среди 240+ монет Bybit v5 (TON, SUI, DOGE, NOT, PEPE...)"
+          aria-label="Поиск монет Bybit и OKX"
+          title="Поиск по каталогу Bybit Linear + OKX Swap (SUI, NOT, DOGE, PEPE...)"
         >
           <Search size={14} />
           <span>
-            {activeDynamicKey ? `BYBIT · ${shortSymbolName(activeDynamicKey.symbol)}` : 'Поиск · Bybit'}
+            {activeDynamicKey
+              ? `${
+                  activeDynamicKey.venue === 'OkxSwap'
+                    ? 'OKX'
+                    : activeDynamicKey.venue === 'BybitLinear'
+                    ? 'BYBIT'
+                    : activeDynamicKey.venue
+                } · ${shortSymbolName(activeDynamicKey.symbol)}`
+              : 'Поиск · Биржи'}
           </span>
         </button>
 

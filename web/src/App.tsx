@@ -728,12 +728,16 @@ const TerminalApp: React.FC = () => {
 
   const dynamicSym: SymbolAnalytics | null = useMemo(() => {
     if (!dynamicAnalytics) return null;
+    const venue = dynamicAnalytics.meta.key.venue;
     const venueLabel =
-      dynamicAnalytics.meta.key.venue === 'BybitLinear'
+      venue === 'BybitLinear'
         ? 'BYBIT PERP'
-        : dynamicAnalytics.meta.key.venue;
+        : venue === 'OkxSwap'
+        ? 'OKX SWAP'
+        : venue;
     return {
       symbol: dynamicAnalytics.meta.key.symbol,
+      venue,
       venueLabel,
       pricePrecision: dynamicAnalytics.meta.capabilities.pricePrecision,
       price: dynamicAnalytics.price,
