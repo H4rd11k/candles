@@ -1,6 +1,8 @@
 mod auth;
+mod bybit;
 mod ingest;
 mod paper;
+mod registry;
 mod security;
 mod widget_api;
 
@@ -88,6 +90,12 @@ pub fn build_app(state: AppState, limiter: RateLimiter) -> Router {
         .route_service("/widget", serve_widget)
         .route("/api/v1/snapshot", get(get_snapshot))
         .route("/api/v1/mode", post(post_mode))
+        .route("/api/v1/instruments", get(registry::get_instruments_search))
+        .route(
+            "/api/v1/instrument/{venue}/{symbol}",
+            get(registry::get_dynamic_instrument),
+        )
+        .route("/api/v1/watchlist/strip", get(registry::get_watchlist_strip))
         .route("/api/v1/decision/profile", post(paper::post_decision_profile))
         .route("/api/v1/paper", get(paper::get_paper_ledger))
         .route("/api/v1/paper/open", post(paper::post_paper_open))
@@ -173,6 +181,8 @@ async fn main() {
     let ws_semaphore = Arc::new(Semaphore::new(MAX_WS_CLIENTS));
     let ws_clients = Arc::new(AtomicUsize::new(0));
     let http_client = build_http_client();
+    let (registry, bybit_cmd_rx) = registry::EngineRegistry::new(http_client.clone());
+    registry.spawn_background(bybit_cmd_rx);
 
     let hub_boot = hub.clone();
     let tx_boot = snap_tx.clone();
@@ -191,6 +201,7 @@ async fn main() {
     let state = AppState {
         hub,
         paper,
+        registry,
         snap_tx,
         snap_rx,
         auth,
@@ -234,9 +245,11 @@ mod tests {
         let tmp_dir = std::env::temp_dir().join(format!("qp-test-{}", uuid::Uuid::new_v4()));
         let auth = AuthManager::with_options(tmp_dir, require_auth).expect("auth");
         let limiter = RateLimiter::new();
+        let (registry, _bybit_rx) = registry::EngineRegistry::new(build_http_client());
         let state = AppState {
             hub: hub.clone(),
             paper: Arc::new(RwLock::new(paper::PaperLedger::new())),
+            registry,
             snap_tx: snap_tx.clone(),
             snap_rx,
             auth,
@@ -727,5 +740,57 @@ mod tests {
                 "Static route {static_path} should not be rate limited"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_dynamic_instruments_search_and_watchlist_strip() {
+        let (app, _) = test_app();
+
+        // 1. Search for TON returns TON-USDT from BybitLinear catalog
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/instruments?q=TON&venue=BybitLinear")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let items: serde_json::Value = serde_json::from_slice(
+            &res.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        let arr = items.as_array().unwrap();
+        assert!(
+            arr.iter().any(|it| it["key"]["symbol"] == "TON-USDT"),
+            "Expected TON-USDT in /api/v1/instruments?q=TON"
+        );
+
+        // 2. Watchlist strip responds 200 JSON cleanly
+        let res_strip = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/watchlist/strip")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_strip.status(), StatusCode::OK);
+
+        // 3. Invalid venue/symbol rejected cleanly with 400
+        let res_bad = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/instrument/UnknownVenue/TON-USDT")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_bad.status(), StatusCode::BAD_REQUEST);
     }
 }

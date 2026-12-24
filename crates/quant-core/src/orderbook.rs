@@ -142,6 +142,89 @@ impl L2OrderBook {
         self.last_update_id = last_update_id;
     }
 
+    /// Venue-agnostic direct delta update (Bybit v5, OKX v5, etc.) where sequence validation
+    /// is handled by the venue adapter. Applies level updates, adaptive spoofing churn, and pruning.
+    pub fn apply_direct_delta(
+        &mut self,
+        seq: u64,
+        bids: &[BookLevel],
+        asks: &[BookLevel],
+        timestamp_ms: u64,
+    ) {
+        let (mid_approx, spread_bps_approx) =
+            match (self.bids.keys().next_back(), self.asks.keys().next()) {
+                (Some(&b), Some(&a)) => {
+                    let bf = Self::dequantize(b);
+                    let af = Self::dequantize(a);
+                    let m = 0.5 * (bf + af);
+                    let sp = if m > 0.0 {
+                        ((af - bf) / m) * 10_000.0
+                    } else {
+                        2.0
+                    };
+                    (m, sp)
+                }
+                _ => (0.0, 2.0),
+            };
+        let band_bps = (spread_bps_approx * 3.0).clamp(6.0, 40.0);
+        let near_touch_band = (mid_approx * (band_bps / 10_000.0)).max(1e-6);
+
+        let mut churned = 0.0_f64;
+        let mut max_updated_bid: Option<i64> = None;
+        for b in bids {
+            if !Self::valid_price(b.price) || !b.qty.is_finite() || b.qty < 0.0 {
+                continue;
+            }
+            let tick = Self::quantize(b.price);
+            let prev = self.bids.get(&tick).copied().unwrap_or(0.0);
+            let near = mid_approx <= 0.0 || (mid_approx - b.price).abs() <= near_touch_band;
+            if b.qty <= QTY_EPSILON {
+                self.bids.remove(&tick);
+                if near {
+                    churned += prev;
+                }
+            } else {
+                if near && b.qty < prev {
+                    churned += prev - b.qty;
+                }
+                self.bids.insert(tick, b.qty);
+                max_updated_bid = Some(max_updated_bid.map_or(tick, |m| m.max(tick)));
+            }
+        }
+
+        let mut min_updated_ask: Option<i64> = None;
+        for a in asks {
+            if !Self::valid_price(a.price) || !a.qty.is_finite() || a.qty < 0.0 {
+                continue;
+            }
+            let tick = Self::quantize(a.price);
+            let prev = self.asks.get(&tick).copied().unwrap_or(0.0);
+            let near = mid_approx <= 0.0 || (a.price - mid_approx).abs() <= near_touch_band;
+            if a.qty <= QTY_EPSILON {
+                self.asks.remove(&tick);
+                if near {
+                    churned += prev;
+                }
+            } else {
+                if near && a.qty < prev {
+                    churned += prev - a.qty;
+                }
+                self.asks.insert(tick, a.qty);
+                min_updated_ask = Some(min_updated_ask.map_or(tick, |m| m.min(tick)));
+            }
+        }
+
+        if churned > 0.0 {
+            self.churn_events.push_back((timestamp_ms, churned));
+        }
+        self.prune_windows(timestamp_ms);
+        self.prune_crossed(max_updated_bid, min_updated_ask);
+        self.trim_depth();
+        if seq > self.last_update_id {
+            self.last_update_id = seq;
+        }
+    }
+
     pub fn apply_diff(
         &mut self,
         first_id_u: u64,
@@ -167,11 +250,19 @@ impl L2OrderBook {
             };
         }
 
-        let mid_approx = match (self.bids.keys().next_back(), self.asks.keys().next()) {
-            (Some(&b), Some(&a)) => 0.5 * (Self::dequantize(b) + Self::dequantize(a)),
-            _ => 0.0,
+        let (mid_approx, spread_bps_approx) = match (self.bids.keys().next_back(), self.asks.keys().next()) {
+            (Some(&b), Some(&a)) => {
+                let bf = Self::dequantize(b);
+                let af = Self::dequantize(a);
+                let m = 0.5 * (bf + af);
+                let sp = if m > 0.0 { ((af - bf) / m) * 10_000.0 } else { 2.0 };
+                (m, sp)
+            }
+            _ => (0.0, 2.0),
         };
-        let near_touch_band = (mid_approx * 0.0006).max(1e-6); // 6 bps near-touch spoofing zone
+        // Adaptive near-touch spoofing band: scales with asset spread (6..40 bps) for altcoins
+        let band_bps = (spread_bps_approx * 3.0).clamp(6.0, 40.0);
+        let near_touch_band = (mid_approx * (band_bps / 10_000.0)).max(1e-6);
 
         let mut churned = 0.0_f64;
         let mut max_updated_bid: Option<i64> = None;

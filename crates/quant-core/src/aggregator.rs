@@ -15,42 +15,80 @@ impl QuantAggregator {
         tail: &TailRiskMetrics,
         timestamp_ms: u64,
     ) -> (f64, f64, String, f64, Vec<FactorContribution>, Vec<AnomalyAlert>) {
+        Self::aggregate_dynamic(
+            symbol.as_str(),
+            Some(book),
+            flow,
+            regime,
+            Some(deriv),
+            tail,
+            timestamp_ms,
+        )
+    }
+
+    /// Multi-venue / dynamic-symbol aggregator with automatic weight renormalization
+    /// when derivatives or L2 book are unavailable (Spot-only or TON DEX tokens).
+    pub fn aggregate_dynamic(
+        symbol_label: &str,
+        book: Option<&OrderBookMetrics>,
+        flow: &OrderFlowMetrics,
+        regime: &RegimeMetrics,
+        deriv: Option<&DerivativesMetrics>,
+        tail: &TailRiskMetrics,
+        timestamp_ms: u64,
+    ) -> (f64, f64, String, f64, Vec<FactorContribution>, Vec<AnomalyAlert>) {
+        let obi_l20 = book.map_or(0.0, |b| b.obi_l20);
+        let micro_skew = book.map_or(0.0, |b| b.microprice_skew_bps);
+        let spoof = book.map_or(0.0, |b| b.spoofing_churn_score);
+
         // 1. Order Flow & Microstructure Z-score
-        let flow_z = (book.obi_l20 * 2.2
+        let flow_z = (obi_l20 * 2.2
             + flow.hawkes_imbalance * 1.4
-            + (book.microprice_skew_bps / 3.0).clamp(-2.0, 2.0))
+            + (micro_skew / 3.0).clamp(-2.0, 2.0))
             .clamp(-3.0, 3.0);
 
-        // 2. Derivatives Positioning Z-score
-        let deriv_z = (-deriv.funding_z_score * 0.45 + (deriv.oi_change_pct / 2.0).clamp(-1.5, 1.5))
-            .clamp(-3.0, 3.0);
+        // 2. Derivatives Positioning Z-score (optional for Spot/DEX)
+        let deriv_z = deriv
+            .map(|d| {
+                (-d.funding_z_score * 0.45 + (d.oi_change_pct / 2.0).clamp(-1.5, 1.5))
+                    .clamp(-3.0, 3.0)
+            })
+            .unwrap_or(0.0);
 
         // 3. Regime & Hurst Momentum (signed by trend direction so downtrends are negative, not bullish)
         let trend_dir = if regime.vwap_z_score.is_finite() && regime.vwap_z_score.abs() > 0.05 {
             regime.vwap_z_score.signum()
         } else if flow.cvd_1m.is_finite() && flow.cvd_1m.abs() > 1e-9 {
             flow.cvd_1m.signum()
-        } else if book.microprice_skew_bps.is_finite() && book.microprice_skew_bps.abs() > 1e-6 {
-            book.microprice_skew_bps.signum()
+        } else if micro_skew.is_finite() && micro_skew.abs() > 1e-6 {
+            micro_skew.signum()
         } else {
             0.0
         };
         let regime_bias = match regime.hmm_state {
             HmmState::DirectionalTrend => (regime.hurst_rs - 0.5) * 4.0 * trend_dir,
-            HmmState::LowVolRange => -(book.microprice_skew_bps / 4.0).clamp(-1.0, 1.0),
+            HmmState::LowVolRange => -(micro_skew / 4.0).clamp(-1.0, 1.0),
             HmmState::HighVolPanic => -flow.vpin * 1.8,
         }
         .clamp(-3.0, 3.0);
 
         // 4. Absorption / Spoofing dampening
-        let micro_penalty = (-book.spoofing_churn_score * 1.2 + flow.absorption_score * 0.8)
-            .clamp(-2.0, 2.0);
+        let micro_penalty = (-spoof * 1.2 + flow.absorption_score * 0.8).clamp(-2.0, 2.0);
+
+        // Renormalize weights to 1.0 if derivatives pillar is absent
+        let raw_w = [
+            0.42,
+            if deriv.is_some() { 0.24 } else { 0.0 },
+            0.20,
+            0.14,
+        ];
+        let w_sum: f64 = raw_w.iter().sum::<f64>().max(1e-6);
 
         let factors = vec![
-            ("Поток ордеров (OBI + Hawkes)", 0.42, flow_z),
-            ("Деривативы (Funding + OI)", 0.24, deriv_z),
-            ("Режим (HMM + Hurst)", 0.20, regime_bias),
-            ("Микроструктура (Absorption/Spoof)", 0.14, micro_penalty),
+            ("Поток ордеров (OBI + Hawkes)", raw_w[0] / w_sum, flow_z),
+            ("Деривативы (Funding + OI)", raw_w[1] / w_sum, deriv_z),
+            ("Режим (HMM + Hurst)", raw_w[2] / w_sum, regime_bias),
+            ("Микроструктура (Absorption/Spoof)", raw_w[3] / w_sum, micro_penalty),
         ];
 
         let mut contributions = Vec::with_capacity(factors.len());
@@ -69,7 +107,7 @@ impl QuantAggregator {
 
         let stress_index = ((flow.vpin * 38.0)
             + (regime.hmm_probs[2] * 32.0)
-            + (book.spoofing_churn_score * 15.0)
+            + (spoof * 15.0)
             + ((tail.cvar_99_pct / 5.0).min(1.0) * 15.0))
             .clamp(0.0, 100.0);
 
@@ -84,25 +122,25 @@ impl QuantAggregator {
         let mut alerts = Vec::new();
         if flow.vpin > 0.65 {
             alerts.push(AnomalyAlert {
-                id: format!("{}-vpin", symbol.as_str()),
+                id: format!("{symbol_label}-vpin"),
                 severity: "critical".to_string(),
                 title: "Токсичный поток (VPIN)".to_string(),
                 detail: format!("VPIN достиг {:.2} ({:.0}-й перцентиль) — высокий риск импульса", flow.vpin, flow.vpin_cdf_pct),
                 timestamp_ms,
             });
         }
-        if book.spoofing_churn_score > 0.62 {
+        if spoof > 0.62 {
             alerts.push(AnomalyAlert {
-                id: format!("{}-spoof", symbol.as_str()),
+                id: format!("{symbol_label}-spoof"),
                 severity: "warn".to_string(),
                 title: "Аномальные отмены / спуфинг в стакане".to_string(),
-                detail: format!("Индекс отмен у спреда: {:.0}%", book.spoofing_churn_score * 100.0),
+                detail: format!("Индекс отмен у спреда: {:.0}%", spoof * 100.0),
                 timestamp_ms,
             });
         }
         if flow.absorption_score > 0.65 {
             alerts.push(AnomalyAlert {
-                id: format!("{}-absorb", symbol.as_str()),
+                id: format!("{symbol_label}-absorb"),
                 severity: "info".to_string(),
                 title: "Поглощение лимитной стеной".to_string(),
                 detail: format!("Сильный рыночный поток поглощается лимитками ({:.0}%)", flow.absorption_score * 100.0),

@@ -7,6 +7,7 @@ use crate::types::{
 #[derive(Debug, Clone)]
 pub struct DerivativesEngine {
     latest: DerivativesTick,
+    funding_interval_hours: u8,
     funding_history: VecDeque<f64>,
     oi_history: VecDeque<f64>,
     price_history: VecDeque<f64>,
@@ -28,10 +29,15 @@ impl DerivativesEngine {
                 open_interest: 0.0,
                 timestamp_ms: 0,
             },
+            funding_interval_hours: 8,
             funding_history: VecDeque::with_capacity(120),
             oi_history: VecDeque::with_capacity(120),
             price_history: VecDeque::with_capacity(120),
         }
+    }
+
+    pub fn set_funding_interval_hours(&mut self, hours: u8) {
+        self.funding_interval_hours = hours.clamp(1, 24);
     }
 
     pub fn reset(&mut self) {
@@ -90,11 +96,12 @@ impl DerivativesEngine {
         } else {
             0.0
         };
-        // Standard Binance perpetual annualized funding yield (3 settlements/day * 365 days)
-        let annualized_funding_pct = self.latest.funding_rate * 3.0 * 365.0 * 100.0;
-        // Implied annualized carry from instantaneous spot-perp basis over 8h convergence cycle
+        // Venue-accurate annualized funding yield (supports 8h, 4h, or 1h altcoin funding intervals)
+        let settlements_per_day = 24.0 / (self.funding_interval_hours.max(1) as f64);
+        let annualized_funding_pct = self.latest.funding_rate * settlements_per_day * 365.0 * 100.0;
+        // Implied annualized carry from instantaneous spot-perp basis over convergence cycle
         let annualized_basis_pct = if index > 0.0 {
-            ((mark - index) / index) * 3.0 * 365.0 * 100.0
+            ((mark - index) / index) * settlements_per_day * 365.0 * 100.0
         } else {
             0.0
         };

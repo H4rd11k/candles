@@ -58,6 +58,7 @@ impl SnapshotBundle {
 pub struct AppState {
     pub hub: Arc<RwLock<EngineHub>>,
     pub paper: Arc<RwLock<crate::paper::PaperLedger>>,
+    pub registry: Arc<crate::registry::EngineRegistry>,
     pub snap_tx: watch::Sender<SnapshotBundle>,
     pub snap_rx: watch::Receiver<SnapshotBundle>,
     pub auth: AuthManager,

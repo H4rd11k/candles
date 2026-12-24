@@ -1,6 +1,7 @@
 pub mod aggregator;
 pub mod decision;
 pub mod derivatives;
+pub mod instrument_engine;
 pub mod orderbook;
 pub mod orderflow;
 pub mod regime;
@@ -17,6 +18,7 @@ pub use decision::{
     FEATURE_SCHEMA_VERSION, NUM_MODEL_FEATURES,
 };
 pub use derivatives::DerivativesEngine;
+pub use instrument_engine::{InstrumentAnalytics, InstrumentEngine, WatchlistStripItem};
 pub use orderbook::{L2OrderBook, SyncStatus};
 pub use orderflow::OrderFlowEngine;
 pub use regime::RegimeEngine;
