@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Activity, AlertTriangle, ArrowUpRight, HelpCircle } from 'lucide-react';
 import type {
   CrossAssetMetrics,
@@ -29,6 +29,13 @@ const KIND_TO_TAB: Record<WidgetKind, TabId> = {
   risk: 'statarb',
   statarb: 'statarb',
 };
+
+const fmtSigned1 = (v: number) => fmtSigned(v, 1);
+const fmtFixed1 = (v: number) => v.toFixed(1);
+const fmtVpin = (v: number) => `VPIN ${v.toFixed(1)}%`;
+const fmtHurst = (v: number) => `Hurst ${v.toFixed(2)}`;
+const fmtCvar = (v: number) => `CVaR ${v.toFixed(2)}%`;
+const fmtStatArbZ = (v: number) => `Z ${fmtSigned(v, 2)}σ`;
 
 export const OverviewTab: React.FC<Props> = React.memo(({
   sym,
@@ -83,6 +90,12 @@ export const OverviewTab: React.FC<Props> = React.memo(({
       : 'signal-badge';
 
   const priceDigits = priceDecimals(sym.price, sym.pricePrecision);
+  const fmtPriceWithDigits = useCallback((v: number) => fmtPrice(v, priceDigits), [priceDigits]);
+  const onToggleVwap = useCallback(() => {
+    triggerHaptic('selection');
+    setShowVwap((v) => !v);
+  }, []);
+  const onNavigateWidgets = useCallback(() => onNavigate('widgets'), [onNavigate]);
   const pressureScale = Math.max(-1, Math.min(1, sym.directionalPressure / 100));
   const stressScale = Math.max(0.02, Math.min(1, sym.stressIndex / 100));
 
@@ -126,7 +139,7 @@ export const OverviewTab: React.FC<Props> = React.memo(({
               <div style={{ fontSize: 'var(--fs-hero)', fontWeight: 800, letterSpacing: '-0.035em' }}>
                 <SlotNumber
                   value={sym.price}
-                  format={(v) => fmtPrice(v, priceDigits)}
+                  format={fmtPriceWithDigits}
                   resetKey={sym.symbol}
                 />
               </div>
@@ -141,7 +154,7 @@ export const OverviewTab: React.FC<Props> = React.memo(({
                 <strong>
                   <AnimatedNumber
                     value={sym.orderbook.microprice}
-                    format={(v) => fmtPrice(v, priceDigits)}
+                    format={fmtPriceWithDigits}
                     resetKey={sym.symbol}
                   />
                 </strong>
@@ -154,7 +167,7 @@ export const OverviewTab: React.FC<Props> = React.memo(({
                 <strong>
                   <AnimatedNumber
                     value={sym.regime.vwap}
-                    format={(v) => fmtPrice(v, priceDigits)}
+                    format={fmtPriceWithDigits}
                     resetKey={sym.symbol}
                   />
                 </strong>
@@ -184,7 +197,7 @@ export const OverviewTab: React.FC<Props> = React.memo(({
               >
                 <AnimatedNumber
                   value={sym.directionalPressure}
-                  format={(v) => fmtSigned(v, 1)}
+                  format={fmtSigned1}
                   resetKey={sym.symbol}
                 />
               </div>
@@ -216,7 +229,7 @@ export const OverviewTab: React.FC<Props> = React.memo(({
               >
                 <AnimatedNumber
                   value={sym.stressIndex}
-                  format={(v) => v.toFixed(1)}
+                  format={fmtFixed1}
                   resetKey={sym.symbol}
                 />
               </div>
@@ -291,10 +304,7 @@ export const OverviewTab: React.FC<Props> = React.memo(({
               type="button"
               className={`pill-btn ${showVwap ? 'primary' : ''}`}
               aria-pressed={showVwap}
-              onClick={() => {
-                triggerHaptic('selection');
-                setShowVwap((v) => !v);
-              }}
+              onClick={onToggleVwap}
             >
               VWAP
             </button>
@@ -388,7 +398,7 @@ export const OverviewTab: React.FC<Props> = React.memo(({
                   >
                     <AnimatedNumber
                       value={f.contribution}
-                      format={(v) => fmtSigned(v, 1)}
+                      format={fmtSigned1}
                       resetKey={sym.symbol}
                     />{' '}
                     <span style={{ fontSize: 10.5, fontWeight: 600, color: 'var(--text-secondary)' }}>
@@ -429,7 +439,7 @@ export const OverviewTab: React.FC<Props> = React.memo(({
             type="button"
             className="pill-btn"
             style={{ minBlockSize: 32, padding: '4px 10px', fontSize: 11.5 }}
-            onClick={() => onNavigate('widgets')}
+            onClick={onNavigateWidgets}
           >
             <span>Настроить</span>
             <ArrowUpRight size={13} />
@@ -471,28 +481,28 @@ export const OverviewTab: React.FC<Props> = React.memo(({
                   {w.kind === 'vpin' && (
                     <AnimatedNumber
                       value={target.orderflow.vpin * 100}
-                      format={(v) => `VPIN ${v.toFixed(1)}%`}
+                      format={fmtVpin}
                       resetKey={w.id}
                     />
                   )}
                   {w.kind === 'regime' && (
                     <AnimatedNumber
                       value={target.regime.hurstRs}
-                      format={(v) => `Hurst ${v.toFixed(2)}`}
+                      format={fmtHurst}
                       resetKey={w.id}
                     />
                   )}
                   {w.kind === 'risk' && (
                     <AnimatedNumber
                       value={target.tailRisk.cvar99Pct}
-                      format={(v) => `CVaR ${v.toFixed(2)}%`}
+                      format={fmtCvar}
                       resetKey={w.id}
                     />
                   )}
                   {w.kind === 'statarb' && (
                     <AnimatedNumber
                       value={crossAsset.pairs[0]?.spreadZScore ?? 0}
-                      format={(v) => `Z ${fmtSigned(v, 2)}σ`}
+                      format={fmtStatArbZ}
                       resetKey={w.id}
                     />
                   )}

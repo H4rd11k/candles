@@ -25,7 +25,27 @@ const PROFILE_OPTIONS: { value: ExecutionProfile; label: string }[] = [
   { value: 'TelegramWalletSpot', label: 'TG Wallet (80 bps · 4ч Long)' },
 ];
 
-export const DecisionPaperPanel: React.FC<{ sym: SymbolAnalytics }> = ({ sym }) => {
+const fmtEvNetBps = (v: number) => `${fmtSigned(v, 1)} bps`;
+const fmtUsdDefault = (v: number) => fmtUsd(v);
+
+function extractPaperSnapshot(payload: unknown): PaperLedgerSnapshot | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const obj = payload as Record<string, unknown>;
+  const candidate =
+    typeof obj.equityUsd === 'number' && Array.isArray(obj.openPositions)
+      ? obj
+      : obj.ledger && typeof obj.ledger === 'object'
+      ? (obj.ledger as Record<string, unknown>)
+      : obj.snapshot && typeof obj.snapshot === 'object'
+      ? (obj.snapshot as Record<string, unknown>)
+      : null;
+  if (candidate && typeof candidate.equityUsd === 'number' && Array.isArray(candidate.openPositions)) {
+    return candidate as unknown as PaperLedgerSnapshot;
+  }
+  return null;
+}
+
+export const DecisionPaperPanel: React.FC<{ sym: SymbolAnalytics }> = React.memo(({ sym }) => {
   const d = sym.decision;
   const [paper, setPaper] = useState<PaperLedgerSnapshot | null>(null);
   const [copied, setCopied] = useState(false);
@@ -35,6 +55,7 @@ export const DecisionPaperPanel: React.FC<{ sym: SymbolAnalytics }> = ({ sym }) 
   useEffect(() => {
     let alive = true;
     const poll = () => {
+      if (!alive || document.hidden) return;
       fetch('/api/v1/paper')
         .then((r) => (r.ok ? r.json() : null))
         .then((data: PaperLedgerSnapshot | null) => {
@@ -91,12 +112,22 @@ export const DecisionPaperPanel: React.FC<{ sym: SymbolAnalytics }> = ({ sym }) 
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ symbol: sym.symbol }),
       });
-      const json = await res.json();
+      const json: Record<string, unknown> | null = await res.json().catch(() => null);
       if (res.ok) {
-        setPaper(json);
-        setActionMsg(`Открыта Paper-позиция ${shortSymbolName(sym.symbol)} (${d.action})`);
+        const snapshot = extractPaperSnapshot(json);
+        if (snapshot) setPaper(snapshot);
+        const serverMsg = typeof json?.message === 'string' ? json.message : null;
+        setActionMsg(serverMsg ?? `Открыта Paper-позиция ${shortSymbolName(sym.symbol)} (${d.action})`);
       } else {
-        setActionMsg(json.error ?? 'Вход отклонен');
+        const errMsg =
+          typeof json?.error === 'string'
+            ? json.error
+            : typeof json?.message === 'string'
+            ? json.message
+            : res.status === 401
+            ? 'Требуется авторизация Passkey для открытия Paper-позиции'
+            : `Вход отклонён сервером (HTTP ${res.status})`;
+        setActionMsg(errMsg);
       }
     } catch {
       setActionMsg('Ошибка сети при открытии Paper-сделки');
@@ -212,7 +243,7 @@ export const DecisionPaperPanel: React.FC<{ sym: SymbolAnalytics }> = ({ sym }) 
             >
               <AnimatedNumber
                 value={d.evNetBps}
-                format={(v) => `${fmtSigned(v, 1)} bps`}
+                format={fmtEvNetBps}
                 resetKey={`${sym.symbol}-${d.profile}`}
               />
             </div>
@@ -437,7 +468,7 @@ export const DecisionPaperPanel: React.FC<{ sym: SymbolAnalytics }> = ({ sym }) 
               <div className="metric-tile">
                 <div style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>Эквити</div>
                 <div style={{ fontSize: 15, fontWeight: 800 }}>
-                  <AnimatedNumber value={paper.equityUsd} format={(v) => fmtUsd(v)} />
+                  <AnimatedNumber value={paper.equityUsd} format={fmtUsdDefault} />
                 </div>
                 <div
                   className="tabular"
@@ -559,4 +590,4 @@ export const DecisionPaperPanel: React.FC<{ sym: SymbolAnalytics }> = ({ sym }) 
       </section>
     </>
   );
-};
+});

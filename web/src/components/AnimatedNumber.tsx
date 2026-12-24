@@ -19,7 +19,7 @@ interface AnimatedNumberProps {
  * - Uses WAAPI element.animate() for directional tick tint (0 forced layout reflows!).
  * - Keeps default duration <= 180ms so tweens settle cleanly between 250ms ticks on 120Hz HyperOS displays.
  */
-export const AnimatedNumber: React.FC<AnimatedNumberProps> = ({
+export const AnimatedNumber: React.FC<AnimatedNumberProps> = React.memo(({
   value,
   format,
   resetKey,
@@ -111,7 +111,7 @@ export const AnimatedNumber: React.FC<AnimatedNumberProps> = ({
       {initialTextRef.current}
     </span>
   );
-};
+});
 
 // ============================================================================
 // SlotNumber: GPU-Composited Mechanical Odometer Ticker for Hero Prices
@@ -127,7 +127,7 @@ interface SlotNumberProps {
 
 const DIGITS = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
 
-export const SlotNumber: React.FC<SlotNumberProps> = ({
+export const SlotNumber: React.FC<SlotNumberProps> = React.memo(({
   value,
   format,
   resetKey,
@@ -188,7 +188,7 @@ export const SlotNumber: React.FC<SlotNumberProps> = ({
       })}
     </span>
   );
-};
+});
 
 /**
  * Measures the active button inside a .segmented-control container to drive

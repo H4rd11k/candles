@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -11,16 +11,31 @@ import {
   X,
 } from 'lucide-react';
 import { useSlidingPill } from './components/AnimatedNumber';
-import { AssetSearchSheet } from './components/AssetSearchSheet';
-import { CrossRiskTab } from './components/CrossRiskTab';
-import { MicrostructureTab } from './components/MicrostructureTab';
 import { OverviewTab } from './components/OverviewTab';
-import { QuantRegimeTab } from './components/QuantRegimeTab';
-import { SecurityVaultSheet } from './components/SecurityVaultSheet';
-import { StandaloneWidgetView } from './components/StandaloneWidgetView';
 import { TopDynamicBar } from './components/TopDynamicBar';
-import { WidgetsStudioTab } from './components/WidgetsStudioTab';
 import { DEFAULT_VAULT_DATA, saveWithActiveKey } from './crypto/vault';
+
+const MicrostructureTab = React.lazy(() =>
+  import('./components/MicrostructureTab').then((m) => ({ default: m.MicrostructureTab }))
+);
+const QuantRegimeTab = React.lazy(() =>
+  import('./components/QuantRegimeTab').then((m) => ({ default: m.QuantRegimeTab }))
+);
+const CrossRiskTab = React.lazy(() =>
+  import('./components/CrossRiskTab').then((m) => ({ default: m.CrossRiskTab }))
+);
+const WidgetsStudioTab = React.lazy(() =>
+  import('./components/WidgetsStudioTab').then((m) => ({ default: m.WidgetsStudioTab }))
+);
+const SecurityVaultSheet = React.lazy(() =>
+  import('./components/SecurityVaultSheet').then((m) => ({ default: m.SecurityVaultSheet }))
+);
+const AssetSearchSheet = React.lazy(() =>
+  import('./components/AssetSearchSheet').then((m) => ({ default: m.AssetSearchSheet }))
+);
+const StandaloneWidgetView = React.lazy(() =>
+  import('./components/StandaloneWidgetView').then((m) => ({ default: m.StandaloneWidgetView }))
+);
 import type {
   FeedMode,
   HomeWidgetConfig,
@@ -53,6 +68,36 @@ const TAB_ITEMS: { id: TabId; label: string; icon: React.ComponentType<{ size?: 
 
 const VALID_TABS: TabId[] = ['overview', 'microstructure', 'regime', 'statarb', 'widgets'];
 const VALID_SYMS: SymbolCode[] = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'BNBUSDT'];
+
+const TabSuspenseFallback: React.FC = () => (
+  <div className="bento-grid" aria-busy="true" aria-label="Загрузка раздела">
+    <section className="glass-card col-12" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+      <div className="skeleton-block" style={{ blockSize: 20, inlineSize: '34%' }} />
+      <div className="skeleton-block" style={{ blockSize: 168 }} />
+    </section>
+    <section className="glass-card col-6" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+      <div className="skeleton-block" style={{ blockSize: 16, inlineSize: '46%' }} />
+      <div className="skeleton-block" style={{ blockSize: 112 }} />
+    </section>
+    <section className="glass-card col-6" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+      <div className="skeleton-block" style={{ blockSize: 16, inlineSize: '46%' }} />
+      <div className="skeleton-block" style={{ blockSize: 112 }} />
+    </section>
+  </div>
+);
+
+const DialogAutoOpener: React.FC<{
+  dialogRef: React.RefObject<HTMLDialogElement | null>;
+  pendingRef: React.MutableRefObject<boolean>;
+}> = ({ dialogRef, pendingRef }) => {
+  useEffect(() => {
+    if (pendingRef.current && dialogRef.current && !dialogRef.current.open) {
+      pendingRef.current = false;
+      dialogRef.current.showModal();
+    }
+  });
+  return null;
+};
 
 // ============================================================================
 // Crash-Resilient Error Boundary (Zero white-screen crashes on Xiaomi HyperOS 4)
@@ -197,6 +242,8 @@ const TerminalApp: React.FC = () => {
   const [vaultSalt, setVaultSalt] = useState<Uint8Array | null>(null);
   const [activeDynamicKey, setActiveDynamicKey] = useState<InstrumentKey | null>(null);
   const [dynamicAnalytics, setDynamicAnalytics] = useState<InstrumentAnalytics | null>(null);
+  const [securityMounted, setSecurityMounted] = useState(false);
+  const [searchMounted, setSearchMounted] = useState(false);
 
   const pausedRef = useRef(paused);
   pausedRef.current = paused;
@@ -210,6 +257,8 @@ const TerminalApp: React.FC = () => {
   const sentinelRef = useRef<HTMLDivElement | null>(null);
   const securityDialogRef = useRef<HTMLDialogElement | null>(null);
   const searchDialogRef = useRef<HTMLDialogElement | null>(null);
+  const securityOpenPendingRef = useRef(false);
+  const searchOpenPendingRef = useRef(false);
   const forceReconnectRef = useRef<(() => void) | null>(null);
 
   const showToast = useCallback((text: string) => {
@@ -639,8 +688,26 @@ const TerminalApp: React.FC = () => {
     () => setTheme((t) => (t === 'system' ? 'dark' : t === 'dark' ? 'light' : 'system')),
     []
   );
-  const onOpenSecurity = useCallback(() => securityDialogRef.current?.showModal(), []);
-  const onOpenSearch = useCallback(() => searchDialogRef.current?.showModal(), []);
+  const onOpenSecurity = useCallback(() => {
+    if (securityDialogRef.current) {
+      securityDialogRef.current.showModal();
+    } else {
+      securityOpenPendingRef.current = true;
+      setSecurityMounted(true);
+    }
+  }, []);
+  const onOpenSearch = useCallback(() => {
+    if (searchDialogRef.current) {
+      searchDialogRef.current.showModal();
+    } else {
+      searchOpenPendingRef.current = true;
+      setSearchMounted(true);
+    }
+  }, []);
+  const onClearDynamic = useCallback(() => {
+    setActiveDynamicKey(null);
+    setDynamicAnalytics(null);
+  }, []);
   const onTapTicker = useCallback(() => {
     if (activeTab !== 'overview') {
       switchTab('overview');
@@ -791,24 +858,28 @@ const TerminalApp: React.FC = () => {
                 onNavigate={switchTab}
               />
             )}
-            {activeTab === 'microstructure' && (
-              <MicrostructureTab
-                sym={activeSym}
-                vpinThreshold={vaultData.vpinAlertThreshold}
-              />
-            )}
-            {activeTab === 'regime' && <QuantRegimeTab sym={activeSym} />}
-            {activeTab === 'statarb' && (
-              <CrossRiskTab sym={activeSym} crossAsset={market.crossAsset} />
-            )}
-            {activeTab === 'widgets' && (
-              <WidgetsStudioTab
-                widgets={vaultData.widgets}
-                onChangeWidgets={updateWidgets}
-                allSymbols={market.symbols}
-                crossAsset={market.crossAsset}
-                activeSymbol={activeSymbol}
-              />
+            {activeTab !== 'overview' && (
+              <Suspense fallback={<TabSuspenseFallback />}>
+                {activeTab === 'microstructure' && (
+                  <MicrostructureTab
+                    sym={activeSym}
+                    vpinThreshold={vaultData.vpinAlertThreshold}
+                  />
+                )}
+                {activeTab === 'regime' && <QuantRegimeTab sym={activeSym} />}
+                {activeTab === 'statarb' && (
+                  <CrossRiskTab sym={activeSym} crossAsset={market.crossAsset} />
+                )}
+                {activeTab === 'widgets' && (
+                  <WidgetsStudioTab
+                    widgets={vaultData.widgets}
+                    onChangeWidgets={updateWidgets}
+                    allSymbols={market.symbols}
+                    crossAsset={market.crossAsset}
+                    activeSymbol={activeSymbol}
+                  />
+                )}
+              </Suspense>
             )}
           </>
         )}
@@ -838,24 +909,31 @@ const TerminalApp: React.FC = () => {
         })}
       </nav>
 
-      <SecurityVaultSheet
-        dialogRef={securityDialogRef}
-        vaultUnlocked={vaultKey !== null}
-        vaultData={vaultData}
-        onUnlock={onUnlockVault}
-        onLock={onLockVault}
-        onUpdateVaultData={updateVaultData}
-      />
+      {securityMounted && (
+        <Suspense fallback={null}>
+          <SecurityVaultSheet
+            dialogRef={securityDialogRef}
+            vaultUnlocked={vaultKey !== null}
+            vaultData={vaultData}
+            onUnlock={onUnlockVault}
+            onLock={onLockVault}
+            onUpdateVaultData={updateVaultData}
+          />
+          <DialogAutoOpener dialogRef={securityDialogRef} pendingRef={securityOpenPendingRef} />
+        </Suspense>
+      )}
 
-      <AssetSearchSheet
-        dialogRef={searchDialogRef}
-        activeDynamicKey={activeDynamicKey}
-        onSelectInstrument={handleSelectDynamicInstrument}
-        onClearDynamic={() => {
-          setActiveDynamicKey(null);
-          setDynamicAnalytics(null);
-        }}
-      />
+      {searchMounted && (
+        <Suspense fallback={null}>
+          <AssetSearchSheet
+            dialogRef={searchDialogRef}
+            activeDynamicKey={activeDynamicKey}
+            onSelectInstrument={handleSelectDynamicInstrument}
+            onClearDynamic={onClearDynamic}
+          />
+          <DialogAutoOpener dialogRef={searchDialogRef} pendingRef={searchOpenPendingRef} />
+        </Suspense>
+      )}
     </div>
   );
 };
@@ -866,7 +944,9 @@ export const App: React.FC = () => {
     return (
       <TerminalErrorBoundary>
         <div className="ambient-mesh" />
-        <StandaloneWidgetView />
+        <Suspense fallback={<TabSuspenseFallback />}>
+          <StandaloneWidgetView />
+        </Suspense>
       </TerminalErrorBoundary>
     );
   }

@@ -162,14 +162,22 @@ function lerp(a: number, b: number, t: number): number {
   return a + (b - a) * t;
 }
 
-function lerpArray(from: number[], to: number[], t: number): number[] {
-  if (from.length !== to.length) return to;
-  const out = new Array<number>(to.length);
-  for (let i = 0; i < to.length; i++) {
+function lerpArrayInto(from: number[], to: number[], t: number, out: number[]): number[] {
+  const len = to.length;
+  if (from.length !== len) {
+    if (out.length !== len) out.length = len;
+    for (let i = 0; i < len; i++) out[i] = to[i];
+    return out;
+  }
+  if (out.length !== len) out.length = len;
+  for (let i = 0; i < len; i++) {
     out[i] = from[i] + (to[i] - from[i]) * t;
   }
   return out;
 }
+
+const VP_BUCKETS = 16;
+const vpScratch = new Float64Array(VP_BUCKETS);
 
 function fillRoundedBar(
   ctx: CanvasRenderingContext2D,
@@ -395,7 +403,7 @@ export const PriceConeCanvas: React.FC<{
   vwapSeries?: number[];
   showVwap?: boolean;
   structure?: StructureMetrics;
-}> = ({ symbol, candles, cone, liqClusters, vwapSeries = [], showVwap = true, structure }) => {
+}> = React.memo(({ symbol, candles, cone, liqClusters, vwapSeries = [], showVwap = true, structure }) => {
   const id = useId();
   const ref = useRef<HTMLCanvasElement | null>(null);
   const { envRef, tick: resizeTick } = useCanvasEnv(ref);
@@ -404,7 +412,6 @@ export const PriceConeCanvas: React.FC<{
   const drawLatestRef = useRef<(() => void) | null>(null);
   const [hud, setHud] = useState<{ text: string; alignRight: boolean } | null>(null);
 
-  const windowCount = envRef.current.width < 460 ? 38 : 64;
   const visibleRef = useRef<Candle[]>([]);
   const coneLenRef = useRef(cone.length);
   coneLenRef.current = cone.length;
@@ -456,6 +463,12 @@ export const PriceConeCanvas: React.FC<{
       Math.abs(target.lastClose - prev.lastClose) / Math.max(1e-6, prev.lastClose) > 0.2;
 
     const from: PriceAnimState = symbolSwitched ? target : prev;
+    const tickIdxs = [0, Math.floor(visible.length / 2), visible.length - 1];
+    const timeLabels = tickIdxs.map((ti) => (visible[ti] ? fmtTimeHm(visible[ti].openTime) : ''));
+    const u1Buf = new Array<number>(target.coneUpper1.length);
+    const l1Buf = new Array<number>(target.coneLower1.length);
+    const u2Buf = new Array<number>(target.coneUpper2.length);
+    const l2Buf = new Array<number>(target.coneLower2.length);
 
     const drawFrame = (eased: number) => {
       const { width: w, dpr, palette: pal } = envRef.current;
@@ -473,10 +486,10 @@ export const PriceConeCanvas: React.FC<{
       const curLastClose = lerp(from.lastClose, target.lastClose, eased);
       const curLastHigh = lerp(from.lastHigh, target.lastHigh, eased);
       const curLastLow = lerp(from.lastLow, target.lastLow, eased);
-      const curU1 = lerpArray(from.coneUpper1, target.coneUpper1, eased);
-      const curL1 = lerpArray(from.coneLower1, target.coneLower1, eased);
-      const curU2 = lerpArray(from.coneUpper2, target.coneUpper2, eased);
-      const curL2 = lerpArray(from.coneLower2, target.coneLower2, eased);
+      const curU1 = lerpArrayInto(from.coneUpper1, target.coneUpper1, eased, u1Buf);
+      const curL1 = lerpArrayInto(from.coneLower1, target.coneLower1, eased, l1Buf);
+      const curU2 = lerpArrayInto(from.coneUpper2, target.coneUpper2, eased, u2Buf);
+      const curL2 = lerpArrayInto(from.coneLower2, target.coneLower2, eased, l2Buf);
 
       const span = Math.max(1e-6, curMaxP - curMinP);
       const yOf = (p: number) => padT + ((curMaxP - p) / span) * plotH;
@@ -497,34 +510,35 @@ export const PriceConeCanvas: React.FC<{
         ctx.fillText(priceLabel.toFixed(priceLabel > 100 ? 1 : 3), w - padR + 6, yy + 3.5);
       }
 
-      // Bottom time axis (3 clean HH:MM labels)
+      // Bottom time axis (3 clean HH:MM labels, precomputed outside rAF)
       ctx.fillStyle = pal.textSecondary;
       ctx.font = AXIS_FONT;
-      const tickIdxs = [0, Math.floor(visible.length / 2), visible.length - 1];
-      for (const ti of tickIdxs) {
-        const c = visible[ti];
-        if (!c) continue;
-        const tx = padL + ti * colW + colW * 0.5;
-        const label = fmtTimeHm(c.openTime);
+      for (let k = 0; k < tickIdxs.length; k++) {
+        const label = timeLabels[k];
+        if (!label) continue;
+        const tx = padL + tickIdxs[k] * colW + colW * 0.5;
         const tw = ctx.measureText(label).width;
         ctx.fillText(label, Math.max(padL, Math.min(w - padR - tw, tx - tw / 2)), h - 6);
       }
 
-      // Volume Profile horizontal histogram (16 price buckets)
-      const buckets = 16;
-      const vp = new Array<number>(buckets).fill(0);
-      for (const c of visible) {
+      // Volume Profile horizontal histogram (16 price buckets, zero-alloc Float64Array)
+      vpScratch.fill(0);
+      for (let i = 0; i < visible.length; i++) {
+        const c = visible[i];
         const bIdx = Math.min(
-          buckets - 1,
-          Math.max(0, Math.floor(((c.close - curMinP) / span) * buckets))
+          VP_BUCKETS - 1,
+          Math.max(0, Math.floor(((c.close - curMinP) / span) * VP_BUCKETS))
         );
-        vp[bIdx] += c.volume;
+        vpScratch[bIdx] += c.volume;
       }
-      const maxVp = Math.max(...vp, 1e-6);
-      const bucketH = plotH / buckets;
+      let maxVp = 1e-6;
+      for (let b = 0; b < VP_BUCKETS; b++) {
+        if (vpScratch[b] > maxVp) maxVp = vpScratch[b];
+      }
+      const bucketH = plotH / VP_BUCKETS;
       ctx.fillStyle = pal.isDark ? 'rgba(148, 163, 184, 0.16)' : 'rgba(15, 23, 42, 0.10)';
-      for (let b = 0; b < buckets; b++) {
-        const bw = (vp[b] / maxVp) * (plotW * 0.22);
+      for (let b = 0; b < VP_BUCKETS; b++) {
+        const bw = (vpScratch[b] / maxVp) * (plotW * 0.22);
         const by = padT + plotH - (b + 1) * bucketH;
         ctx.fillRect(w - padR - bw, by + 1, bw, Math.max(2, bucketH - 2));
       }
@@ -576,7 +590,9 @@ export const PriceConeCanvas: React.FC<{
 
         ctx.beginPath();
         ctx.moveTo(startX, yOf(curLastClose));
-        curU2.forEach((u, idx) => ctx.lineTo(startX + (idx + 1) * colW, yOf(u)));
+        for (let idx = 0; idx < curU2.length; idx++) {
+          ctx.lineTo(startX + (idx + 1) * colW, yOf(curU2[idx]));
+        }
         for (let idx = curL2.length - 1; idx >= 0; idx--) {
           ctx.lineTo(startX + (idx + 1) * colW, yOf(curL2[idx]));
         }
@@ -590,7 +606,9 @@ export const PriceConeCanvas: React.FC<{
 
         ctx.beginPath();
         ctx.moveTo(startX, yOf(curLastClose));
-        curU1.forEach((u, idx) => ctx.lineTo(startX + (idx + 1) * colW, yOf(u)));
+        for (let idx = 0; idx < curU1.length; idx++) {
+          ctx.lineTo(startX + (idx + 1) * colW, yOf(curU1[idx]));
+        }
         for (let idx = curL1.length - 1; idx >= 0; idx--) {
           ctx.lineTo(startX + (idx + 1) * colW, yOf(curL1[idx]));
         }
@@ -600,7 +618,8 @@ export const PriceConeCanvas: React.FC<{
       }
 
       // Candlesticks (rounded crisp bodies)
-      visible.forEach((c, i) => {
+      for (let i = 0; i < visible.length; i++) {
+        const c = visible[i];
         const isLast = i === visible.length - 1;
         const closeP = isLast ? curLastClose : c.close;
         const highP = isLast ? Math.max(curLastHigh, c.open, closeP) : c.high;
@@ -624,7 +643,7 @@ export const PriceConeCanvas: React.FC<{
         ctx.beginPath();
         ctx.roundRect(x - bodyW / 2, top, bodyW, bodyH, Math.min(1.5, bodyW * 0.3));
         ctx.fill();
-      });
+      }
 
       // Live price laser + beacon + right-axis badge
       const liveX = padL + (visible.length - 1) * colW + colW * 0.5;
@@ -668,12 +687,12 @@ export const PriceConeCanvas: React.FC<{
       // Session VWAP curve overlay
       if (showVwap && visibleVwap.length === visible.length) {
         ctx.beginPath();
-        visibleVwap.forEach((v, i) => {
+        for (let i = 0; i < visibleVwap.length; i++) {
           const x = padL + i * colW + colW * 0.5;
-          const y = yOf(v);
+          const y = yOf(visibleVwap[i]);
           if (i === 0) ctx.moveTo(x, y);
           else ctx.lineTo(x, y);
-        });
+        }
         ctx.strokeStyle = pal.amber;
         ctx.lineWidth = 1.8;
         ctx.setLineDash([4, 3]);
@@ -743,7 +762,7 @@ export const PriceConeCanvas: React.FC<{
     }
 
     return () => cancelSharedTween(`price-${id}`);
-  }, [symbol, candles, cone, liqClusters, vwapSeries, showVwap, structure, resizeTick, id, envRef, windowCount]);
+  }, [symbol, candles, cone, liqClusters, vwapSeries, showVwap, structure, resizeTick, id, envRef]);
 
   const scrubBind = useCanvasScrub((localX, width, isTouch) => {
     const visible = visibleRef.current;
@@ -792,7 +811,7 @@ export const PriceConeCanvas: React.FC<{
       <canvas ref={ref} style={{ height: 292 }} {...scrubBind} />
     </div>
   );
-};
+});
 
 // ============================================================================
 // 2. Smooth L2 Order Book Depth & Stoikov Microprice Canvas (Interactive!)
@@ -828,7 +847,7 @@ function resampleDepth(
   return { xs, qs };
 }
 
-export const OrderBookCanvas: React.FC<{ symbol?: string; book: OrderBookMetrics }> = ({
+export const OrderBookCanvas: React.FC<{ symbol?: string; book: OrderBookMetrics }> = React.memo(({
   symbol,
   book,
 }) => {
@@ -866,6 +885,10 @@ export const OrderBookCanvas: React.FC<{ symbol?: string; book: OrderBookMetrics
     const snap = !prev || prev.symbol !== symbol;
     const from: DepthAnimState = snap ? target : prev;
     const h = 216;
+    const bidXBuf = new Array<number>(SAMPLES);
+    const bidQBuf = new Array<number>(SAMPLES);
+    const askXBuf = new Array<number>(SAMPLES);
+    const askQBuf = new Array<number>(SAMPLES);
 
     const drawFrame = (eased: number) => {
       const { width: w, dpr, palette: pal } = envRef.current;
@@ -877,10 +900,10 @@ export const OrderBookCanvas: React.FC<{ symbol?: string; book: OrderBookMetrics
       const curMaxP = lerp(from.maxP, target.maxP, eased);
       const curMaxQ = lerp(from.maxQ, target.maxQ, eased);
       const curMicro = lerp(from.microprice, target.microprice, eased);
-      const curBidX = lerpArray(from.bidX, target.bidX, eased);
-      const curBidQ = lerpArray(from.bidQ, target.bidQ, eased);
-      const curAskX = lerpArray(from.askX, target.askX, eased);
-      const curAskQ = lerpArray(from.askQ, target.askQ, eased);
+      const curBidX = lerpArrayInto(from.bidX, target.bidX, eased, bidXBuf);
+      const curBidQ = lerpArrayInto(from.bidQ, target.bidQ, eased, bidQBuf);
+      const curAskX = lerpArrayInto(from.askX, target.askX, eased, askXBuf);
+      const curAskQ = lerpArrayInto(from.askQ, target.askQ, eased, askQBuf);
 
       const span = Math.max(1e-6, curMaxP - curMinP);
       const padB = 24;
@@ -1061,13 +1084,13 @@ export const OrderBookCanvas: React.FC<{ symbol?: string; book: OrderBookMetrics
       <canvas ref={ref} style={{ height: 216 }} {...scrubBind} />
     </div>
   );
-};
+});
 
 // ============================================================================
 // 3. Smooth FFT Spectral Density Bars Canvas (Interactive!)
 // ============================================================================
 
-export const FftSpectrumCanvas: React.FC<{ symbol?: string; bins: FftBin[] }> = ({
+export const FftSpectrumCanvas: React.FC<{ symbol?: string; bins: FftBin[] }> = React.memo(({
   symbol,
   bins,
 }) => {
@@ -1091,20 +1114,22 @@ export const FftSpectrumCanvas: React.FC<{ symbol?: string; bins: FftBin[] }> = 
     const fromNorm = snap ? targetNorm : prevPowersRef.current.norm;
 
     const h = 158;
+    const curBuf = new Array<number>(targetNorm.length);
     const drawFrame = (eased: number) => {
       const { width: w, dpr, palette: pal } = envRef.current;
       const ctx = prepareCanvas(canvas, w, h, dpr);
       if (!ctx) return;
       ctx.clearRect(0, 0, w, h);
 
-      const cur = lerpArray(fromNorm, targetNorm, eased);
+      const cur = lerpArrayInto(fromNorm, targetNorm, eased, curBuf);
       const barW = (w - 16) / bins.length;
       let peakIdx = 0;
       for (let i = 1; i < cur.length; i++) {
         if (cur[i] > cur[peakIdx]) peakIdx = i;
       }
 
-      cur.forEach((norm, i) => {
+      for (let i = 0; i < cur.length; i++) {
+        const norm = cur[i];
         const bh = Math.max(2, norm * (h - 34));
         const x = 8 + i * barW;
         const bw = Math.max(2.5, barW - 3);
@@ -1114,7 +1139,7 @@ export const FftSpectrumCanvas: React.FC<{ symbol?: string; bins: FftBin[] }> = 
         ctx.fillStyle = isHovered ? pal.amber : isPeak || norm > 0.7 ? pal.cyan : pal.blue;
         ctx.globalAlpha = isHovered ? 1 : isPeak || norm > 0.7 ? 0.95 : 0.62;
         fillRoundedBar(ctx, x + 1, y, bw, bh, 3.5);
-      });
+      }
       ctx.globalAlpha = 1;
 
       // Peak label
@@ -1182,13 +1207,13 @@ export const FftSpectrumCanvas: React.FC<{ symbol?: string; bins: FftBin[] }> = 
       <canvas ref={ref} style={{ height: 158 }} {...scrubBind} />
     </div>
   );
-};
+});
 
 // ============================================================================
 // 4. Smooth StatArb Spread Z-Score Canvas (Interactive!)
 // ============================================================================
 
-export const SpreadZCanvas: React.FC<{ pairKey?: string; zHistory: number[] }> = ({
+export const SpreadZCanvas: React.FC<{ pairKey?: string; zHistory: number[] }> = React.memo(({
   pairKey,
   zHistory,
 }) => {
@@ -1209,13 +1234,14 @@ export const SpreadZCanvas: React.FC<{ pairKey?: string; zHistory: number[] }> =
     const from = snap ? zHistory : prevRef.current.vals;
 
     const h = 166;
+    const curBuf = new Array<number>(zHistory.length);
     const drawFrame = (eased: number) => {
       const { width: w, dpr, palette: pal } = envRef.current;
       const ctx = prepareCanvas(canvas, w, h, dpr);
       if (!ctx) return;
       ctx.clearRect(0, 0, w, h);
 
-      const cur = lerpArray(from, zHistory, eased);
+      const cur = lerpArrayInto(from, zHistory, eased, curBuf);
       const padR = 38;
       const yOf = (z: number) => 14 + ((3.5 - Math.max(-3.5, Math.min(3.5, z))) / 7.0) * (h - 28);
 
@@ -1255,14 +1281,14 @@ export const SpreadZCanvas: React.FC<{ pairKey?: string; zHistory: number[] }> =
       ctx.beginPath();
       let lastX = 8;
       let lastY = yOf(0);
-      cur.forEach((z, i) => {
+      for (let i = 0; i < cur.length; i++) {
         const x = 8 + (i / (cur.length - 1)) * (w - padR - 12);
-        const y = yOf(z);
+        const y = yOf(cur[i]);
         lastX = x;
         lastY = y;
         if (i === 0) ctx.moveTo(x, y);
         else ctx.lineTo(x, y);
-      });
+      }
       ctx.stroke();
 
       // Live head dot
@@ -1349,13 +1375,13 @@ export const SpreadZCanvas: React.FC<{ pairKey?: string; zHistory: number[] }> =
       <canvas ref={ref} style={{ height: 166 }} {...scrubBind} />
     </div>
   );
-};
+});
 
 // ============================================================================
 // 5. Smooth CVD Sparkline Canvas (Interactive!)
 // ============================================================================
 
-export const CvdSparkCanvas: React.FC<{ symbol?: string; history: number[] }> = ({
+export const CvdSparkCanvas: React.FC<{ symbol?: string; history: number[] }> = React.memo(({
   symbol,
   history,
 }) => {
@@ -1376,15 +1402,20 @@ export const CvdSparkCanvas: React.FC<{ symbol?: string; history: number[] }> = 
     const from = snap ? history : prevRef.current.vals;
 
     const h = 88;
+    const curBuf = new Array<number>(history.length);
     const drawFrame = (eased: number) => {
       const { width: w, dpr, palette: pal } = envRef.current;
       const ctx = prepareCanvas(canvas, w, h, dpr);
       if (!ctx) return;
       ctx.clearRect(0, 0, w, h);
 
-      const cur = lerpArray(from, history, eased);
-      const minV = Math.min(...cur);
-      const maxV = Math.max(...cur);
+      const cur = lerpArrayInto(from, history, eased, curBuf);
+      let minV = cur[0];
+      let maxV = cur[0];
+      for (let i = 1; i < cur.length; i++) {
+        if (cur[i] < minV) minV = cur[i];
+        if (cur[i] > maxV) maxV = cur[i];
+      }
       const span = Math.max(1e-6, maxV - minV);
       const up = cur[cur.length - 1] >= cur[0];
       const strokeColor = up ? pal.green : pal.red;
@@ -1409,14 +1440,14 @@ export const CvdSparkCanvas: React.FC<{ symbol?: string; history: number[] }> = 
       ctx.beginPath();
       let lastX = 6;
       let lastY = yOf(cur[0]);
-      cur.forEach((v, i) => {
+      for (let i = 0; i < cur.length; i++) {
         const x = 6 + (i / (cur.length - 1)) * (w - 12);
-        const y = yOf(v);
+        const y = yOf(cur[i]);
         lastX = x;
         lastY = y;
         if (i === 0) ctx.moveTo(x, y);
         else ctx.lineTo(x, y);
-      });
+      }
       ctx.strokeStyle = strokeColor;
       ctx.lineWidth = 2;
       ctx.stroke();
@@ -1498,4 +1529,4 @@ export const CvdSparkCanvas: React.FC<{ symbol?: string; history: number[] }> = 
       <canvas ref={ref} style={{ height: 88 }} {...scrubBind} />
     </div>
   );
-};
+});
