@@ -16,7 +16,7 @@ use quant_core::{feature_schema_fingerprint, VenueId};
 
 use crate::causal::{export_dataset_csv, extract_causal_dataset};
 use crate::gbdt::GbdtTrainConfig;
-use crate::loader::load_or_fetch_bars;
+use crate::loader::{load_or_fetch_bars, load_or_fetch_deriv_history};
 use crate::walkforward::{
     format_markdown_report, run_purged_walk_forward, WalkForwardConfig, WalkForwardReport,
 };
@@ -28,6 +28,7 @@ struct CliArgs {
     folds: usize,
     symbols: Vec<(VenueId, String)>,
     export_csv: bool,
+    cost_bps: f64,
     wf_cfg: WalkForwardConfig,
 }
 
@@ -37,6 +38,7 @@ fn parse_args() -> CliArgs {
     let mut step_bars = 3usize;
     let mut folds = 4usize;
     let mut export_csv = false;
+    let mut cost_bps = 11.0_f64;
     let mut symbols_raw = "BTCUSDT,ETHUSDT,SOLUSDT,BYBIT:SUIUSDT".to_string();
     let mut wf_cfg = WalkForwardConfig::default();
 
@@ -95,6 +97,10 @@ fn parse_args() -> CliArgs {
                 wf_cfg.gbdt.enable_feature_selection = false;
                 i += 1;
             }
+            "--cost-bps" if i + 1 < args.len() => {
+                cost_bps = args[i + 1].parse().unwrap_or(cost_bps);
+                i += 2;
+            }
             "--export-csv" => {
                 export_csv = true;
                 i += 1;
@@ -129,6 +135,7 @@ fn parse_args() -> CliArgs {
         folds,
         symbols,
         export_csv,
+        cost_bps,
         wf_cfg,
     }
 }
@@ -171,13 +178,34 @@ async fn main() {
             }
         };
 
+        let deriv_history = match load_or_fetch_deriv_history(&client, &data_dir, *venue, sym, cli.days).await {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!(
+                    "[warn] Deriv history unavailable for {}:{} ({e}); continuing with neutral derivatives",
+                    venue.as_str(),
+                    sym
+                );
+                Vec::new()
+            }
+        };
+
         eprintln!(
-            "[causal] Extracting strictly causal 26-feature Triple-Barrier dataset for {}:{} ({} bars)...",
+            "[causal] Extracting strictly causal 26-feature Triple-Barrier dataset for {}:{} ({} bars, {} deriv pts, label_cost={:.1} bps)...",
             venue.as_str(),
             sym,
-            bars.len()
+            bars.len(),
+            deriv_history.len(),
+            cli.cost_bps
         );
-        let samples = extract_causal_dataset(sym, &bars, cli.horizon_mins, cli.step_bars, 11.0);
+        let samples = extract_causal_dataset(
+            sym,
+            &bars,
+            &deriv_history,
+            cli.horizon_mins,
+            cli.step_bars,
+            cli.cost_bps,
+        );
         if samples.len() < 400 {
             eprintln!("[warn] Too few causal samples for {} ({})", sym, samples.len());
             continue;

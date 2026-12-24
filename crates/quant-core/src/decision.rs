@@ -637,9 +637,21 @@ impl DecisionEngine {
             .filter(|&m| m > 0.0)
             .unwrap_or_else(|| sanitize_finite(last_price, 0.0).max(0.0));
 
-        let raw_entry_price = match (candidate_side, book) {
-            (TradeAction::Long, Some(b)) if b.best_ask.is_finite() && b.best_ask > 0.0 => b.best_ask,
-            (TradeAction::Short, Some(b)) if b.best_bid.is_finite() && b.best_bid > 0.0 => b.best_bid,
+        let is_maker = config.profile.is_maker();
+        let raw_entry_price = match (candidate_side, book, is_maker) {
+            // Passive post-only limit rests at near touch (best_bid for Long, best_ask for Short)
+            (TradeAction::Long, Some(b), true) if b.best_bid.is_finite() && b.best_bid > 0.0 => {
+                b.best_bid
+            }
+            (TradeAction::Short, Some(b), true) if b.best_ask.is_finite() && b.best_ask > 0.0 => {
+                b.best_ask
+            }
+            (TradeAction::Long, Some(b), false) if b.best_ask.is_finite() && b.best_ask > 0.0 => {
+                b.best_ask
+            }
+            (TradeAction::Short, Some(b), false) if b.best_bid.is_finite() && b.best_bid > 0.0 => {
+                b.best_bid
+            }
             _ => mid,
         };
         let entry_price = meta
@@ -679,16 +691,28 @@ impl DecisionEngine {
         let stop_loss_price = meta.map(|m| m.round_to_tick(raw_sl)).unwrap_or(raw_sl);
         let take_profit_price = meta.map(|m| m.round_to_tick(raw_tp)).unwrap_or(raw_tp);
 
-        // Full round-trip execution cost breakdown (taker fees + spread + Kyle's lambda market impact)
+        // Full round-trip execution cost breakdown (fees + spread + Kyle's lambda market impact)
         let fee_bps = sanitize_finite(2.0 * config.taker_fee_bps.max(0.0), 20.0);
-        let spread_bps = book
+        let raw_spread_bps = book
             .map(|b| sanitize_finite(b.spread_bps, 5.0).clamp(0.5, 500.0))
             .unwrap_or(5.0);
+        // Passive maker limit orders do not cross the spread on entry, retaining a 25% adverse-selection buffer
+        let spread_bps = if is_maker {
+            sanitize_finite(raw_spread_bps * 0.25, 1.0)
+        } else {
+            raw_spread_bps
+        };
         let kyle = flow
             .map(|f| sanitize_finite(f.kyle_lambda_bps_per_m, 0.0).clamp(0.0, 5_000.0))
             .unwrap_or(0.0);
         let notional = sanitize_finite(config.order_notional_usd, 1_000.0).max(0.0);
-        let impact_bps = sanitize_finite(2.0 * kyle * (notional / 1_000_000.0), 0.0).clamp(0.0, 250.0);
+        let raw_impact_bps =
+            sanitize_finite(2.0 * kyle * (notional / 1_000_000.0), 0.0).clamp(0.0, 250.0);
+        let impact_bps = if is_maker {
+            sanitize_finite(raw_impact_bps * 0.5, 0.0)
+        } else {
+            raw_impact_bps
+        };
         let total_cost_bps = sanitize_finite(fee_bps + spread_bps + impact_bps, fee_bps);
 
         let (win_real, loss_real) = Self::payoff_realization_factors(regime.hmm_state);
@@ -1199,5 +1223,48 @@ mod tests {
         let expected_discounted = 0.55 * (92.0 * wr) - 0.45 * (72.0 * lr);
         assert!((dec.expected_gross_bps - expected_discounted).abs() < 1e-6);
         assert!(dec.expected_gross_bps < 18.2, "Payoff realization must discount naive TP/SL EV");
+    }
+
+    #[test]
+    fn test_maker_profile_uses_passive_touch_and_4bps_roundtrip_fee() {
+        let (book, flow, regime, deriv, tail) =
+            fixture_metrics(0.80, 0.20, 0.40, HmmState::DirectionalTrend, 0.30);
+        let model = OnlineAdaptiveModel::new();
+        let taker_dec = DecisionEngine::evaluate_for_profile(
+            ExecutionProfile::BybitPerp,
+            1_000.0,
+            None,
+            120,
+            book.mid_price,
+            Some(&book),
+            Some(&flow),
+            &regime,
+            Some(&deriv),
+            &tail,
+            &strong_bull_attrs(),
+            80.0,
+            None,
+            &model,
+        );
+        let maker_dec = DecisionEngine::evaluate_for_profile(
+            ExecutionProfile::BybitPerpMaker,
+            1_000.0,
+            None,
+            120,
+            book.mid_price,
+            Some(&book),
+            Some(&flow),
+            &regime,
+            Some(&deriv),
+            &tail,
+            &strong_bull_attrs(),
+            80.0,
+            None,
+            &model,
+        );
+        assert_eq!(maker_dec.horizon_mins, 120);
+        assert!((maker_dec.cost.fee_bps - 4.0).abs() < 1e-9);
+        assert!(maker_dec.cost.total_cost_bps < taker_dec.cost.total_cost_bps);
+        assert!((maker_dec.entry_price - book.best_bid).abs() < 1e-9);
     }
 }

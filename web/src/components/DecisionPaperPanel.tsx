@@ -21,7 +21,9 @@ import { AnimatedNumber } from './AnimatedNumber';
 
 const PROFILE_OPTIONS: { value: ExecutionProfile; label: string }[] = [
   { value: 'BybitPerp', label: 'Bybit Perp (5.5 bps · 15м)' },
+  { value: 'BybitPerpMaker', label: 'Bybit Maker (2.0 bps · 2ч Limit)' },
   { value: 'OkxSwap', label: 'OKX Swap (5.0 bps · 15м)' },
+  { value: 'OkxSwapMaker', label: 'OKX Maker (2.0 bps · 2ч Limit)' },
   { value: 'BinanceSpot', label: 'Binance Spot (10 bps · 60м)' },
   { value: 'TelegramWalletSpot', label: 'TG Wallet (80 bps · 4ч Long)' },
 ];
@@ -275,7 +277,11 @@ export const DecisionPaperPanel: React.FC<{ sym: SymbolAnalytics }> = React.memo
             </div>
             <div className="tabular" style={{ fontSize: 10, color: 'var(--ios-cyan)', marginTop: 2 }}>
               BE ≥ {d.cost.totalCostBps.toFixed(1)} bps ·{' '}
-              {d.profile === 'TelegramWalletSpot' ? 'Swap' : 'Taker (Maker ≤ 4 bps)'}
+              {d.profile === 'TelegramWalletSpot'
+                ? 'Swap'
+                : d.profile === 'BybitPerpMaker' || d.profile === 'OkxSwapMaker'
+                ? 'Limit Maker (4 bps RT)'
+                : 'Taker (Maker ≤ 4 bps)'}
             </div>
           </div>
 

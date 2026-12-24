@@ -17,7 +17,7 @@ use quant_core::{
     StructureEngine, FEATURE_NAMES, NUM_MODEL_FEATURES,
 };
 
-use crate::loader::HistoryBar;
+use crate::loader::{align_deriv_at, DerivHistoryPoint, HistoryBar};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BarrierOutcome {
@@ -52,10 +52,12 @@ pub struct CausalSample {
 }
 
 /// Extracts strictly causal 26-feature rows and conservative Triple-Barrier labels.
+/// `deriv_history`: optional ascending historical Funding + OI series (aligned causally via `align_deriv_at`).
 /// `step_bars`: sampling cadence (e.g. `1` = every minute, `3` = every 3 minutes to cut overlap).
 pub fn extract_causal_dataset(
     symbol: &str,
     bars: &[HistoryBar],
+    deriv_history: &[DerivHistoryPoint],
     horizon_mins: usize,
     step_bars: usize,
     reference_cost_bps: f64,
@@ -71,6 +73,14 @@ pub fn extract_causal_dataset(
     let mut online_model = OnlineAdaptiveModel::new();
     let mut cvd_window: VecDeque<f64> = VecDeque::with_capacity(64);
     let mut vol_window: VecDeque<f64> = VecDeque::with_capacity(64);
+    // Causal derivatives rolling windows:
+    // - `funding_window`: up to 90 distinct/8h funding settlements (~30 days)
+    // - `oi_delta_window`: up to 72 5m OI relative changes (~6 hours)
+    let mut funding_window: VecDeque<f64> = VecDeque::with_capacity(96);
+    let mut oi_delta_window: VecDeque<f64> = VecDeque::with_capacity(80);
+    let mut last_funding_seen: Option<f64> = None;
+    let mut last_funding_push_bar: usize = 0;
+    let mut last_oi_seen: Option<f64> = None;
     let mut candle_buf: Vec<quant_core::Candle> = Vec::with_capacity(260);
     let mut out = Vec::with_capacity((bars.len() - warmup) / step + 1);
 
@@ -81,6 +91,41 @@ pub fn extract_causal_dataset(
         let bar = bars[t];
         let c = bar.candle;
         regime_eng.push_candle(c);
+
+        // Strictly causal Funding + OI update using only observations with `ts <= c.open_time`
+        if !deriv_history.is_empty() {
+            if let Some((funding_rate, open_interest)) = align_deriv_at(deriv_history, c.open_time) {
+                if funding_rate.is_finite() {
+                    let changed = last_funding_seen
+                        .map_or(true, |prev| (funding_rate - prev).abs() > 1e-12);
+                    let periodic = t.saturating_sub(last_funding_push_bar) >= 480;
+                    if changed || periodic {
+                        if funding_window.len() >= 90 {
+                            funding_window.pop_front();
+                        }
+                        funding_window.push_back(funding_rate);
+                        last_funding_seen = Some(funding_rate);
+                        last_funding_push_bar = t;
+                    }
+                }
+                if open_interest.is_finite() && open_interest > 0.0 {
+                    if let Some(prev_oi) = last_oi_seen {
+                        if prev_oi > 0.0 && ((open_interest - prev_oi).abs() > 1e-9 || t % 5 == 0) {
+                            let delta_pct = ((open_interest - prev_oi) / prev_oi) * 100.0;
+                            if delta_pct.is_finite() {
+                                if oi_delta_window.len() >= 72 {
+                                    oi_delta_window.pop_front();
+                                }
+                                oi_delta_window.push_back(delta_pct);
+                            }
+                            last_oi_seen = Some(open_interest);
+                        }
+                    } else {
+                        last_oi_seen = Some(open_interest);
+                    }
+                }
+            }
+        }
 
         // Causal per-bar signed order flow delta (buy_volume - sell_volume)
         let sell_vol = (c.volume - bar.buy_volume).max(0.0);
@@ -141,8 +186,8 @@ pub fn extract_causal_dataset(
                 .clamp(-3.0, 3.0),
             0.0,
         );
-        let deriv_funding_z = 0.0; // Historical 1m OHLCV-only mode (neutral derivatives)
-        let deriv_oi_delta_z = 0.0;
+        let deriv_funding_z = compute_rolling_z(&funding_window);
+        let deriv_oi_delta_z = compute_rolling_z(&oi_delta_window);
 
         // Regime-aware directional signal shared with QuantAggregator (Zero Train-Serve Skew)
         let raw_dir_signal = QuantAggregator::regime_directional_signal(
@@ -184,10 +229,12 @@ pub fn extract_causal_dataset(
         );
 
         // Baseline-1 (`OnlineAdaptiveModel`) causal prediction + recording
+        let deriv_pillar_z =
+            sanitize_finite((-deriv_funding_z * 0.45 + deriv_oi_delta_z * 0.55).clamp(-3.0, 3.0), 0.0);
         let fv = FeatureVector {
             factor_z: [
                 bar_cvd_z.clamp(-3.0, 3.0),
-                0.0,
+                deriv_pillar_z,
                 regime_trend_z.clamp(-3.0, 3.0),
                 (structure_feats.sweep_signal_raw * 1.5).clamp(-3.0, 3.0),
             ],
@@ -390,5 +437,70 @@ mod tests {
         let (pnl, outcome) = simulate_triple_barrier(&bars, 0, 15, 100.0, 1.0, 50.0, 40.0);
         assert_eq!(outcome, BarrierOutcome::StopLoss);
         assert!((pnl - (-40.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_causal_deriv_alignment_produces_nonzero_zscores_without_lookahead() {
+        let mut bars = Vec::with_capacity(220);
+        let mut deriv = Vec::new();
+        let base_ts = 1_700_000_000_000u64;
+        let mut price = 100.0_f64;
+        for i in 0..220usize {
+            let ts = base_ts + (i as u64) * 60_000;
+            // Gentle oscillation so regime & volatility warm up cleanly
+            let delta = if i % 2 == 0 { 0.35 } else { -0.25 };
+            let open = price;
+            price += delta;
+            bars.push(HistoryBar {
+                candle: Candle {
+                    open_time: ts,
+                    open,
+                    high: open.max(price) + 0.15,
+                    low: open.min(price) - 0.15,
+                    close: price,
+                    volume: 50.0 + (i % 7) as f64 * 5.0,
+                },
+                buy_volume: 28.0 + (i % 5) as f64 * 3.0,
+            });
+            if i % 5 == 0 {
+                // Distinct funding & non-linear OI growth so rolling z-scores are non-zero
+                let oi = 1_000.0 + (i as f64) * 4.0 + ((i % 15) as f64) * 3.0;
+                let funding = 0.0001 + (i as f64) * 0.000002;
+                deriv.push(DerivHistoryPoint {
+                    timestamp_ms: ts,
+                    funding_rate: funding,
+                    open_interest: oi,
+                });
+            }
+        }
+
+        let samples_with_deriv = extract_causal_dataset("BTCUSDT", &bars, &deriv, 15, 3, 11.0);
+        assert!(!samples_with_deriv.is_empty());
+
+        let has_funding_z = samples_with_deriv
+            .iter()
+            .any(|s| s.features.values[1].abs() > 1e-4);
+        let has_oi_z = samples_with_deriv
+            .iter()
+            .any(|s| s.features.values[2].abs() > 1e-4);
+        assert!(has_funding_z, "Expected non-zero causal deriv_funding_z");
+        assert!(has_oi_z, "Expected non-zero causal deriv_oi_delta_z");
+
+        // Perturbing future deriv points AFTER bar 150 must NOT alter features at bars <= 150 (zero lookahead)
+        let mut deriv_future_mutated = deriv.clone();
+        let cutoff_ts = bars[150].candle.open_time;
+        for pt in &mut deriv_future_mutated {
+            if pt.timestamp_ms > cutoff_ts {
+                pt.funding_rate = 0.05;
+                pt.open_interest = 9_999_999.0;
+            }
+        }
+        let samples_mut = extract_causal_dataset("BTCUSDT", &bars, &deriv_future_mutated, 15, 3, 11.0);
+        for (a, b) in samples_with_deriv.iter().zip(samples_mut.iter()) {
+            if a.bar_index <= 150 {
+                assert_eq!(a.features.values[1], b.features.values[1], "Lookahead detected in deriv_funding_z");
+                assert_eq!(a.features.values[2], b.features.values[2], "Lookahead detected in deriv_oi_delta_z");
+            }
+        }
     }
 }

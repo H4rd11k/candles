@@ -127,10 +127,12 @@ impl InstrumentKey {
 /// Companion execution venue profile coupling fee structure, shortability, and trading horizon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ExecutionProfile {
-    BybitPerp,          // taker 5.5 bps, long_only=false, horizon=15m
-    OkxSwap,            // taker 5.0 bps, long_only=false, horizon=15m
-    BinanceSpot,        // taker 10.0 bps, long_only=true, horizon=60m
-    TelegramWalletSpot, // taker 80.0 bps, long_only=true, horizon=240m (4h swing)
+    BybitPerp,          // taker 5.5 bps/side (11 bps RT), long_only=false, horizon=15m
+    BybitPerpMaker,     // maker limit 2.0 bps/side (4 bps RT), long_only=false, horizon=120m
+    OkxSwap,            // taker 5.0 bps/side (10 bps RT), long_only=false, horizon=15m
+    OkxSwapMaker,       // maker limit 2.0 bps/side (4 bps RT), long_only=false, horizon=120m
+    BinanceSpot,        // taker 10.0 bps/side (20 bps RT), long_only=true, horizon=60m
+    TelegramWalletSpot, // taker 80.0 bps/side (160 bps RT), long_only=true, horizon=240m (4h swing)
 }
 
 impl Default for ExecutionProfile {
@@ -140,17 +142,28 @@ impl Default for ExecutionProfile {
 }
 
 impl ExecutionProfile {
-    pub const ALL: [ExecutionProfile; 4] = [
+    pub const ALL: [ExecutionProfile; 6] = [
         ExecutionProfile::BybitPerp,
+        ExecutionProfile::BybitPerpMaker,
         ExecutionProfile::OkxSwap,
+        ExecutionProfile::OkxSwapMaker,
         ExecutionProfile::BinanceSpot,
         ExecutionProfile::TelegramWalletSpot,
     ];
 
+    pub fn is_maker(&self) -> bool {
+        matches!(
+            self,
+            ExecutionProfile::BybitPerpMaker | ExecutionProfile::OkxSwapMaker
+        )
+    }
+
     pub fn taker_fee_bps(&self) -> f64 {
         match self {
             ExecutionProfile::BybitPerp => 5.5,
+            ExecutionProfile::BybitPerpMaker => 2.0,
             ExecutionProfile::OkxSwap => 5.0,
+            ExecutionProfile::OkxSwapMaker => 2.0,
             ExecutionProfile::BinanceSpot => 10.0,
             ExecutionProfile::TelegramWalletSpot => 80.0,
         }
@@ -167,6 +180,7 @@ impl ExecutionProfile {
     pub fn horizon_mins(&self) -> usize {
         match self {
             ExecutionProfile::BybitPerp | ExecutionProfile::OkxSwap => 15,
+            ExecutionProfile::BybitPerpMaker | ExecutionProfile::OkxSwapMaker => 120,
             ExecutionProfile::BinanceSpot => 60,
             ExecutionProfile::TelegramWalletSpot => 240,
         }
@@ -190,6 +204,7 @@ impl ExecutionProfile {
                 ExecutionProfile::TelegramWalletSpot => 15.0,
                 ExecutionProfile::BinanceSpot => 8.0,
                 ExecutionProfile::BybitPerp | ExecutionProfile::OkxSwap => 5.0,
+                ExecutionProfile::BybitPerpMaker | ExecutionProfile::OkxSwapMaker => 3.0,
             },
             long_only: self.is_long_only(),
         }
@@ -704,6 +719,10 @@ mod tests {
     fn test_execution_profile_horizons_and_long_only() {
         assert!(!ExecutionProfile::BybitPerp.is_long_only());
         assert_eq!(ExecutionProfile::BybitPerp.horizon_mins(), 15);
+        assert!(ExecutionProfile::BybitPerpMaker.is_maker());
+        assert!(ExecutionProfile::OkxSwapMaker.is_maker());
+        assert_eq!(ExecutionProfile::BybitPerpMaker.horizon_mins(), 120);
+        assert!((ExecutionProfile::BybitPerpMaker.taker_fee_bps() - 2.0).abs() < 1e-9);
         assert!(ExecutionProfile::TelegramWalletSpot.is_long_only());
         assert_eq!(ExecutionProfile::TelegramWalletSpot.horizon_mins(), 240);
         assert!((ExecutionProfile::TelegramWalletSpot.taker_fee_bps() - 80.0).abs() < 1e-9);

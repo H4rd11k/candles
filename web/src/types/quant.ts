@@ -169,7 +169,9 @@ export type TradeAction = 'Long' | 'Short' | 'NoTrade';
 
 export type ExecutionProfile =
   | 'BybitPerp'
+  | 'BybitPerpMaker'
   | 'OkxSwap'
+  | 'OkxSwapMaker'
   | 'BinanceSpot'
   | 'TelegramWalletSpot';
 
