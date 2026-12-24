@@ -3,6 +3,7 @@ mod bybit;
 mod ingest;
 mod okx;
 mod paper;
+mod recorder;
 mod registry;
 mod security;
 mod widget_api;
@@ -243,6 +244,12 @@ async fn main() {
         snap_tx.clone(),
         ws_clients.clone(),
         http_client,
+    );
+    recorder::spawn_live_recorder(
+        hub.clone(),
+        paper.clone(),
+        registry.clone(),
+        snap_rx.clone(),
     );
 
     let state = AppState {
