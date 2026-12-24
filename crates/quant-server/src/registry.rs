@@ -16,13 +16,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, RwLock, Semaphore};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::bybit::{
     backfill_bybit_linear, default_bybit_catalog, fetch_bybit_linear_instruments,
     spawn_bybit_linear_stream, BybitStreamCmd,
 };
 use crate::ingest::{now_ms, AppState};
+use crate::okx::{
+    backfill_okx_swap, default_okx_catalog, fetch_okx_swap_instruments,
+    populate_default_okx_ct_vals, spawn_okx_swap_stream, OkxStreamCmd,
+};
 
 const IDLE_EVICTION_MS: u64 = 10 * 60_000; // Evict unpinned dynamic altcoins after 10m idle
 const MAX_DYNAMIC_ENGINES: usize = 64;
@@ -37,39 +41,77 @@ pub struct InstrumentRuntime {
 pub struct EngineRegistry {
     pub engines: DashMap<InstrumentKey, Arc<RwLock<InstrumentRuntime>>>,
     pub catalog: RwLock<Vec<InstrumentMeta>>,
+    pub okx_ct_val: DashMap<String, f64>,
     pub bybit_connected: Arc<AtomicBool>,
+    pub okx_connected: Arc<AtomicBool>,
     bybit_cmd_tx: mpsc::Sender<BybitStreamCmd>,
+    okx_cmd_tx: mpsc::Sender<OkxStreamCmd>,
     backfill_sem: Arc<Semaphore>,
     http_client: reqwest::Client,
 }
 
 impl EngineRegistry {
-    pub fn new(http_client: reqwest::Client) -> (Arc<Self>, mpsc::Receiver<BybitStreamCmd>) {
-        let (cmd_tx, cmd_rx) = mpsc::channel::<BybitStreamCmd>(128);
+    pub fn new(
+        http_client: reqwest::Client,
+    ) -> (
+        Arc<Self>,
+        mpsc::Receiver<BybitStreamCmd>,
+        mpsc::Receiver<OkxStreamCmd>,
+    ) {
+        let (bybit_cmd_tx, bybit_cmd_rx) = mpsc::channel::<BybitStreamCmd>(128);
+        let (okx_cmd_tx, okx_cmd_rx) = mpsc::channel::<OkxStreamCmd>(128);
+        let mut initial_catalog = default_bybit_catalog();
+        initial_catalog.extend(default_okx_catalog());
+        let okx_ct_val = DashMap::new();
+        populate_default_okx_ct_vals(&okx_ct_val);
         let reg = Arc::new(Self {
             engines: DashMap::new(),
-            catalog: RwLock::new(default_bybit_catalog()),
+            catalog: RwLock::new(initial_catalog),
+            okx_ct_val,
             bybit_connected: Arc::new(AtomicBool::new(false)),
-            bybit_cmd_tx: cmd_tx,
+            okx_connected: Arc::new(AtomicBool::new(false)),
+            bybit_cmd_tx,
+            okx_cmd_tx,
             backfill_sem: Arc::new(Semaphore::new(6)),
             http_client,
         });
-        (reg, cmd_rx)
+        (reg, bybit_cmd_rx, okx_cmd_rx)
     }
 
-    pub fn spawn_background(self: &Arc<Self>, cmd_rx: mpsc::Receiver<BybitStreamCmd>) {
-        // 1. Live Bybit v5 Linear multiplexed WebSocket
-        spawn_bybit_linear_stream(Arc::clone(self), cmd_rx);
+    pub fn okx_ct_val(&self, raw_exchange_symbol: &str) -> f64 {
+        self.okx_ct_val
+            .get(raw_exchange_symbol)
+            .map(|v| *v)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(1.0)
+    }
 
-        // 2. Refresh full Bybit Linear perpetual catalog + pin SUI-USDT on boot
+    pub fn spawn_background(
+        self: &Arc<Self>,
+        bybit_cmd_rx: mpsc::Receiver<BybitStreamCmd>,
+        okx_cmd_rx: mpsc::Receiver<OkxStreamCmd>,
+    ) {
+        // 1. Live Bybit v5 Linear & OKX v5 Swap multiplexed WebSockets
+        spawn_bybit_linear_stream(Arc::clone(self), bybit_cmd_rx);
+        spawn_okx_swap_stream(Arc::clone(self), okx_cmd_rx);
+
+        // 2. Refresh Bybit Linear + OKX Swap catalogs + pin default symbols on boot
         let reg_boot = Arc::clone(self);
         tokio::spawn(async move {
-            let fresh = fetch_bybit_linear_instruments(&reg_boot.http_client).await;
-            let count = fresh.len();
-            *reg_boot.catalog.write().await = fresh;
-            info!("Bybit v5 Linear catalog loaded ({count} active USDT perpetuals)");
+            let (bybit_fresh, okx_fresh) = tokio::join!(
+                fetch_bybit_linear_instruments(&reg_boot.http_client),
+                fetch_okx_swap_instruments(&reg_boot.http_client, &reg_boot.okx_ct_val),
+            );
+            let bybit_count = bybit_fresh.len();
+            let okx_count = okx_fresh.len();
+            let mut combined = bybit_fresh;
+            combined.extend(okx_fresh);
+            *reg_boot.catalog.write().await = combined;
+            info!(
+                "Multi-venue catalog loaded ({bybit_count} Bybit Linear + {okx_count} OKX Swap active USDT perpetuals)"
+            );
 
-            for sym_name in ["SUI-USDT", "TON-USDT", "XRP-USDT"] {
+            for sym_name in ["SUI-USDT", "XRP-USDT"] {
                 if let Ok(sym) = Symbol::new(sym_name) {
                     if reg_boot
                         .ensure_subscribed(VenueId::BybitLinear, &sym, true)
@@ -79,6 +121,24 @@ impl EngineRegistry {
                         break;
                     }
                 }
+            }
+
+            let mut pinned_okx = false;
+            for sym_name in ["TON-USDT", "NOT-USDT", "BTC-USDT", "ETH-USDT"] {
+                if let Ok(sym) = Symbol::new(sym_name) {
+                    if reg_boot
+                        .ensure_subscribed(VenueId::OkxSwap, &sym, true)
+                        .await
+                        .is_ok()
+                    {
+                        info!("Pinned default OKX Swap instrument on boot: {sym_name}");
+                        pinned_okx = true;
+                        break;
+                    }
+                }
+            }
+            if !pinned_okx {
+                warn!("Failed to pin any default OKX Swap instrument on boot");
             }
         });
 
@@ -104,9 +164,19 @@ impl EngineRegistry {
                 }
                 for (key, raw) in to_evict {
                     reg_evict.engines.remove(&key);
-                    let _ = reg_evict
-                        .bybit_cmd_tx
-                        .try_send(BybitStreamCmd::Unsubscribe(raw));
+                    match key.venue {
+                        VenueId::BybitLinear => {
+                            let _ = reg_evict
+                                .bybit_cmd_tx
+                                .try_send(BybitStreamCmd::Unsubscribe(raw));
+                        }
+                        VenueId::OkxSwap => {
+                            let _ = reg_evict
+                                .okx_cmd_tx
+                                .try_send(OkxStreamCmd::Unsubscribe(raw));
+                        }
+                        _ => {}
+                    }
                 }
             }
         });
@@ -119,14 +189,36 @@ impl EngineRegistry {
             .cloned()
     }
 
+    pub async fn resolve_venue_for_symbol(&self, symbol: &Symbol) -> Option<VenueId> {
+        for venue in [VenueId::BybitLinear, VenueId::OkxSwap] {
+            let key = InstrumentKey::new(venue, symbol.clone());
+            if self.engines.contains_key(&key) {
+                return Some(venue);
+            }
+        }
+        let cat = self.catalog.read().await;
+        for venue in [VenueId::BybitLinear, VenueId::OkxSwap] {
+            if cat
+                .iter()
+                .any(|m| m.key.venue == venue && m.key.symbol == *symbol)
+            {
+                return Some(venue);
+            }
+        }
+        None
+    }
+
     pub async fn ensure_subscribed(
         &self,
         venue: VenueId,
         symbol: &Symbol,
         pinned: bool,
     ) -> Result<Arc<RwLock<InstrumentRuntime>>, String> {
-        if venue != VenueId::BybitLinear {
-            return Err(format!("Площадка {} пока не подключена для динамических подписок (используйте BybitLinear)", venue.as_str()));
+        if venue != VenueId::BybitLinear && venue != VenueId::OkxSwap {
+            return Err(format!(
+                "Площадка {} пока не подключена для динамических подписок (используйте BybitLinear или OkxSwap)",
+                venue.as_str()
+            ));
         }
         let key = InstrumentKey::new(venue, symbol.clone());
         let now = now_ms();
@@ -162,21 +254,48 @@ impl EngineRegistry {
         }));
         self.engines.insert(key, Arc::clone(&runtime));
 
-        // Subscribe on Bybit WS immediately
-        let _ = self
-            .bybit_cmd_tx
-            .send(BybitStreamCmd::Subscribe(meta.clone()))
-            .await;
+        // Subscribe on venue WS immediately
+        match venue {
+            VenueId::BybitLinear => {
+                let _ = self
+                    .bybit_cmd_tx
+                    .send(BybitStreamCmd::Subscribe(meta.clone()))
+                    .await;
+            }
+            VenueId::OkxSwap => {
+                let _ = self
+                    .okx_cmd_tx
+                    .send(OkxStreamCmd::Subscribe(meta.clone()))
+                    .await;
+            }
+            _ => {}
+        }
 
         // Bound concurrent REST backfills to 6 via semaphore
         if let Ok(_permit) = self.backfill_sem.acquire().await {
-            if let Some(bf) = backfill_bybit_linear(&meta, &self.http_client).await {
-                let mut rt = runtime.write().await;
-                if let Some(dt) = bf.deriv_tick {
-                    rt.engine.deriv.on_tick(dt);
+            match venue {
+                VenueId::BybitLinear => {
+                    if let Some(bf) = backfill_bybit_linear(&meta, &self.http_client).await {
+                        let mut rt = runtime.write().await;
+                        if let Some(dt) = bf.deriv_tick {
+                            rt.engine.deriv.on_tick(dt);
+                        }
+                        rt.engine.load_backfill(bf.candles, bf.open_24h, now_ms());
+                        rt.backfilled = true;
+                    }
                 }
-                rt.engine.load_backfill(bf.candles, bf.open_24h, now_ms());
-                rt.backfilled = true;
+                VenueId::OkxSwap => {
+                    let ct_val = self.okx_ct_val(&meta.raw_exchange_symbol);
+                    if let Some(bf) = backfill_okx_swap(&meta, ct_val, &self.http_client).await {
+                        let mut rt = runtime.write().await;
+                        if let Some(dt) = bf.deriv_tick {
+                            rt.engine.deriv.on_tick(dt);
+                        }
+                        rt.engine.load_backfill(bf.candles, bf.open_24h, now_ms());
+                        rt.backfilled = true;
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -229,11 +348,12 @@ pub struct SearchInstrumentsQuery {
 #[serde(rename_all = "camelCase")]
 pub struct WatchlistStripResponse {
     pub bybit_connected: bool,
+    pub okx_connected: bool,
     pub count: usize,
     pub items: Vec<WatchlistStripItem>,
 }
 
-fn parse_venue(raw: &str) -> Option<VenueId> {
+pub fn parse_venue(raw: &str) -> Option<VenueId> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "bybitlinear" | "bybit" | "bybit-linear" => Some(VenueId::BybitLinear),
         "bybitspot" | "bybit-spot" => Some(VenueId::BybitSpot),
@@ -314,6 +434,7 @@ pub async fn get_watchlist_strip(State(state): State<AppState>) -> Response {
     let items = state.registry.watchlist_strip(profile).await;
     Json(WatchlistStripResponse {
         bybit_connected: state.registry.bybit_connected.load(Ordering::Relaxed),
+        okx_connected: state.registry.okx_connected.load(Ordering::Relaxed),
         count: items.len(),
         items,
     })

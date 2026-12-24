@@ -1,6 +1,7 @@
 mod auth;
 mod bybit;
 mod ingest;
+mod okx;
 mod paper;
 mod registry;
 mod security;
@@ -181,8 +182,54 @@ async fn main() {
     let ws_semaphore = Arc::new(Semaphore::new(MAX_WS_CLIENTS));
     let ws_clients = Arc::new(AtomicUsize::new(0));
     let http_client = build_http_client();
-    let (registry, bybit_cmd_rx) = registry::EngineRegistry::new(http_client.clone());
-    registry.spawn_background(bybit_cmd_rx);
+    let (registry, bybit_cmd_rx, okx_cmd_rx) = registry::EngineRegistry::new(http_client.clone());
+    registry.spawn_background(bybit_cmd_rx, okx_cmd_rx);
+
+    // Background 4 Hz mark-to-market loop for dynamic-venue Paper positions (BybitLinear, OkxSwap)
+    {
+        let paper_dyn = paper.clone();
+        let reg_dyn = registry.clone();
+        tokio::spawn(async move {
+            let mut iv = tokio::time::interval(std::time::Duration::from_millis(250));
+            iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                iv.tick().await;
+                let keys = paper_dyn.read().await.open_dynamic_keys();
+                if keys.is_empty() {
+                    continue;
+                }
+                let now = crate::ingest::now_ms();
+                let mut quotes = Vec::with_capacity(keys.len());
+                for key in keys {
+                    if let Some(entry) = reg_dyn.engines.get(&key) {
+                        let rt_arc = Arc::clone(entry.value());
+                        drop(entry);
+                        // Keep engine alive against idle eviction while a Paper position is open
+                        if let Ok(mut rt) = rt_arc.try_write() {
+                            rt.last_accessed_ms = now;
+                            let ob = rt.engine.book.metrics();
+                            quotes.push(paper::DynamicQuote {
+                                key,
+                                best_bid: ob.best_bid,
+                                best_ask: ob.best_ask,
+                                last_price: rt.engine.last_price,
+                            });
+                        } else if let Ok(rt) = rt_arc.try_read() {
+                            let ob = rt.engine.book.metrics();
+                            quotes.push(paper::DynamicQuote {
+                                key,
+                                best_bid: ob.best_bid,
+                                best_ask: ob.best_ask,
+                                last_price: rt.engine.last_price,
+                            });
+                        };
+                    }
+                }
+                // Always invoke even when `quotes` is empty so horizon TIMEOUTs still settle
+                paper_dyn.write().await.on_dynamic_quotes(&quotes, now);
+            }
+        });
+    }
 
     let hub_boot = hub.clone();
     let tx_boot = snap_tx.clone();
@@ -245,7 +292,7 @@ mod tests {
         let tmp_dir = std::env::temp_dir().join(format!("qp-test-{}", uuid::Uuid::new_v4()));
         let auth = AuthManager::with_options(tmp_dir, require_auth).expect("auth");
         let limiter = RateLimiter::new();
-        let (registry, _bybit_rx) = registry::EngineRegistry::new(build_http_client());
+        let (registry, _bybit_rx, _okx_rx) = registry::EngineRegistry::new(build_http_client());
         let state = AppState {
             hub: hub.clone(),
             paper: Arc::new(RwLock::new(paper::PaperLedger::new())),
@@ -746,12 +793,36 @@ mod tests {
     async fn test_dynamic_instruments_search_and_watchlist_strip() {
         let (app, _) = test_app();
 
-        // 1. Search for TON returns TON-USDT from BybitLinear catalog
+        // 1. Search for NOT returns NOT-USDT-SWAP from OkxSwap catalog
+        let res_okx = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/instruments?q=NOT&venue=OkxSwap")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_okx.status(), StatusCode::OK);
+        let okx_items: serde_json::Value = serde_json::from_slice(
+            &res_okx.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        let okx_arr = okx_items.as_array().unwrap();
+        assert!(
+            okx_arr
+                .iter()
+                .any(|it| it["key"]["symbol"] == "NOT-USDT" && it["rawExchangeSymbol"] == "NOT-USDT-SWAP"),
+            "Expected NOT-USDT-SWAP in /api/v1/instruments?q=NOT&venue=OkxSwap"
+        );
+
+        // 2. Search for SUI returns SUI-USDT from BybitLinear catalog
         let res = app
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/v1/instruments?q=TON&venue=BybitLinear")
+                    .uri("/api/v1/instruments?q=SUI&venue=BybitLinear")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -764,8 +835,8 @@ mod tests {
         .unwrap();
         let arr = items.as_array().unwrap();
         assert!(
-            arr.iter().any(|it| it["key"]["symbol"] == "TON-USDT"),
-            "Expected TON-USDT in /api/v1/instruments?q=TON"
+            arr.iter().any(|it| it["key"]["symbol"] == "SUI-USDT"),
+            "Expected SUI-USDT in /api/v1/instruments?q=SUI"
         );
 
         // 2. Watchlist strip responds 200 JSON cleanly
