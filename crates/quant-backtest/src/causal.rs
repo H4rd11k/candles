@@ -13,8 +13,8 @@ use std::path::Path;
 
 use quant_core::{
     sanitize_finite, CrossRiskEngine, DecisionEngine, FeatureVector, HmmState, ModelFeatureRow,
-    OnlineAdaptiveModel, OrderFlowConfirmation, ProbabilityModel, RegimeEngine, StructureEngine,
-    FEATURE_NAMES, NUM_MODEL_FEATURES,
+    OnlineAdaptiveModel, OrderFlowConfirmation, ProbabilityModel, QuantAggregator, RegimeEngine,
+    StructureEngine, FEATURE_NAMES, NUM_MODEL_FEATURES,
 };
 
 use crate::loader::HistoryBar;
@@ -144,10 +144,24 @@ pub fn extract_causal_dataset(
         let deriv_funding_z = 0.0; // Historical 1m OHLCV-only mode (neutral derivatives)
         let deriv_oi_delta_z = 0.0;
 
-        // Candidate direction strictly from causal features at bar `t`
-        let raw_dir_signal =
-            0.45 * bar_cvd_z + 0.35 * regime_trend_z + 0.20 * structure_feats.sweep_signal_raw;
-        let side_sign = if raw_dir_signal >= 0.0 { 1.0 } else { -1.0 };
+        // Regime-aware directional signal shared with QuantAggregator (Zero Train-Serve Skew)
+        let raw_dir_signal = QuantAggregator::regime_directional_signal(
+            last_regime.hmm_state,
+            last_regime.hurst_rs,
+            last_regime.vwap_z_score,
+            regime_trend_z,
+            bar_cvd_z,
+            structure_feats.dist_to_poc_sigma_signed,
+            structure_feats.sweep_signal_raw,
+        );
+        // Do not force a Long/Short candidate when directional conviction is below threshold
+        let side_sign = if raw_dir_signal.abs() < QuantAggregator::MIN_DIRECTIONAL_CONVICTION {
+            0.0
+        } else if raw_dir_signal > 0.0 {
+            1.0
+        } else {
+            -1.0
+        };
 
         let confidence_quality = sanitize_finite(
             ((1.0 - last_regime.permutation_entropy.clamp(0.0, 1.0)) * 100.0).clamp(15.0, 95.0),
@@ -182,27 +196,31 @@ pub fn extract_causal_dataset(
         let baseline_pred = online_model.predict_tabular(&features);
         online_model.observe(c.open_time, c.close, horizon_sigma_bps, &fv, horizon_mins);
 
-        // HMM-adaptive Triple-Barrier geometry (matches DecisionEngine)
+        // HMM-adaptive Triple-Barrier geometry (exact match with DecisionEngine::evaluate_v2)
         let (m_tp, m_sl) = match last_regime.hmm_state {
-            HmmState::DirectionalTrend => (1.80, 1.00),
+            HmmState::DirectionalTrend => (1.60, 1.00),
             HmmState::LowVolRange => (1.15, 0.90),
-            HmmState::HighVolPanic => (1.60, 1.35),
+            HmmState::HighVolPanic => (1.80, 1.35),
         };
         let tp_bps = (m_tp * horizon_sigma_bps).clamp(12.0, 450.0);
         let sl_bps = (m_sl * horizon_sigma_bps).clamp(10.0, 320.0);
 
-        // Conservative Triple-Barrier forward scan on `t+1 ..= t+horizon_mins`
-        let (gross_pnl_bps, outcome) = simulate_triple_barrier(
-            bars,
-            t,
-            horizon_mins,
-            c.close,
-            side_sign,
-            tp_bps,
-            sl_bps,
-        );
+        // Conservative Triple-Barrier forward scan on `t+1 ..= t+horizon_mins` (skip neutral candidates)
+        let (gross_pnl_bps, outcome) = if side_sign == 0.0 {
+            (0.0, BarrierOutcome::TimeExpiry)
+        } else {
+            simulate_triple_barrier(
+                bars,
+                t,
+                horizon_mins,
+                c.close,
+                side_sign,
+                tp_bps,
+                sl_bps,
+            )
+        };
 
-        let label_y_perp = if gross_pnl_bps - reference_cost_bps > 0.0 {
+        let label_y_perp = if side_sign != 0.0 && gross_pnl_bps - reference_cost_bps > 0.0 {
             1.0
         } else {
             0.0

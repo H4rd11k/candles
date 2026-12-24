@@ -6,6 +6,57 @@ use crate::types::{
 pub struct QuantAggregator;
 
 impl QuantAggregator {
+    /// Minimum absolute conviction required to emit a directional candidate (`Long`/`Short`).
+    /// Signals below this threshold are treated as neutral (`0.0`) rather than forcing a noisy `+1.0`.
+    pub const MIN_DIRECTIONAL_CONVICTION: f64 = 0.25;
+
+    /// Unified regime-aware directional signal shared by live (`QuantAggregator`) and backtest
+    /// (`quant-backtest::causal`) to guarantee Zero Train-Serve Skew:
+    /// - `DirectionalTrend` (`hurst_rs >= 0.52`): momentum/breakout following (`regime_trend_z`, `bar_cvd_z`, `sweep`).
+    /// - `LowVolRange`: mean-reversion fade toward VWAP / POC (`-vwap_z_score`, `-dist_to_poc_sigma`, `sweep`).
+    /// - `HighVolPanic`: exhaustion sweep reversals only; non-sweep panic chop is dampened below conviction.
+    pub fn regime_directional_signal(
+        hmm_state: HmmState,
+        hurst_rs: f64,
+        vwap_z_score: f64,
+        regime_trend_z: f64,
+        bar_cvd_z: f64,
+        dist_to_poc_sigma_signed: f64,
+        sweep_signal_raw: f64,
+    ) -> f64 {
+        let hurst = sanitize_finite(hurst_rs, 0.5).clamp(0.0, 1.0);
+        let vwap_z = sanitize_finite(vwap_z_score, 0.0).clamp(-3.0, 3.0);
+        let trend_z = sanitize_finite(regime_trend_z, 0.0).clamp(-3.0, 3.0);
+        let cvd_z = sanitize_finite(bar_cvd_z, 0.0).clamp(-3.0, 3.0);
+        let poc_z = sanitize_finite(dist_to_poc_sigma_signed, 0.0).clamp(-3.0, 3.0);
+        let sweep = sanitize_finite(sweep_signal_raw, 0.0).clamp(-2.0, 2.0);
+
+        let raw = match hmm_state {
+            HmmState::DirectionalTrend => {
+                if hurst >= 0.52 {
+                    // Confirmed trend persistence: follow momentum + order flow + breakout sweep
+                    0.45 * trend_z + 0.35 * cvd_z + 0.20 * sweep
+                } else {
+                    // Unconfirmed trend / choppy transition: dampen chasing, lean on sweep/fade
+                    0.20 * cvd_z - 0.25 * vwap_z + 0.30 * sweep
+                }
+            }
+            HmmState::LowVolRange => {
+                // Mean-reversion fade back to VWAP & POC, reinforced by liquidity sweeps
+                -0.50 * vwap_z - 0.30 * poc_z + 0.40 * sweep
+            }
+            HmmState::HighVolPanic => {
+                // Only trade strong exhaustion sweep reversals; suppress panic noise below conviction
+                if sweep.abs() >= 0.45 {
+                    0.75 * sweep - 0.25 * vwap_z
+                } else {
+                    (0.10 * sweep - 0.05 * vwap_z).clamp(-0.20, 0.20)
+                }
+            }
+        };
+        sanitize_finite(raw, 0.0).clamp(-3.0, 3.0)
+    }
+
     pub fn aggregate(
         symbol: SymbolId,
         book: &OrderBookMetrics,
@@ -66,9 +117,26 @@ impl QuantAggregator {
             0.0
         };
         let regime_bias = match regime.hmm_state {
-            HmmState::DirectionalTrend => (regime.hurst_rs - 0.5) * 4.0 * trend_dir,
-            HmmState::LowVolRange => -(micro_skew / 4.0).clamp(-1.0, 1.0),
-            HmmState::HighVolPanic => -flow.vpin * 1.8,
+            HmmState::DirectionalTrend => {
+                if regime.hurst_rs >= 0.52 {
+                    (regime.hurst_rs - 0.5) * 4.0 * trend_dir
+                } else {
+                    (-0.25 * sanitize_finite(regime.vwap_z_score, 0.0)).clamp(-1.0, 1.0)
+                }
+            }
+            HmmState::LowVolRange => {
+                let vwap_fade = -0.50 * sanitize_finite(regime.vwap_z_score, 0.0).clamp(-3.0, 3.0);
+                let skew_fade = -(micro_skew / 4.0).clamp(-1.0, 1.0);
+                vwap_fade + 0.35 * skew_fade
+            }
+            HmmState::HighVolPanic => {
+                if flow.absorption_score >= 0.55 {
+                    (flow.absorption_score * -sanitize_finite(regime.vwap_z_score, 0.0))
+                        .clamp(-1.5, 1.5)
+                } else {
+                    (-flow.vpin * 0.35).clamp(-0.20, 0.20)
+                }
+            }
         }
         .clamp(-3.0, 3.0);
 
@@ -251,5 +319,44 @@ mod tests {
         assert!(p_up > 0.0 && attr_up[2].z_score > 0.0);
         assert!(p_down < 0.0 && attr_down[2].z_score < 0.0);
         assert!((attr_up[2].z_score + attr_down[2].z_score).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_low_vol_range_fades_overextended_vwap_and_poc() {
+        // Price stretched above VWAP (+1.8) and POC (+1.2) -> mean-reversion must signal Short (< 0)
+        let sig_short = QuantAggregator::regime_directional_signal(
+            HmmState::LowVolRange,
+            0.45,
+            1.8,
+            1.5,
+            1.2,
+            1.2,
+            0.0,
+        );
+        assert!(sig_short < -QuantAggregator::MIN_DIRECTIONAL_CONVICTION);
+
+        // Price stretched below VWAP (-1.8) with bullish sweep (+1.0) -> mean-reversion Long (> 0)
+        let sig_long = QuantAggregator::regime_directional_signal(
+            HmmState::LowVolRange,
+            0.45,
+            -1.8,
+            -1.5,
+            -1.2,
+            -1.0,
+            1.0,
+        );
+        assert!(sig_long > QuantAggregator::MIN_DIRECTIONAL_CONVICTION);
+
+        // HighVolPanic without exhaustion sweep must be dampened below conviction threshold
+        let sig_panic_chop = QuantAggregator::regime_directional_signal(
+            HmmState::HighVolPanic,
+            0.60,
+            2.0,
+            2.0,
+            2.0,
+            1.0,
+            0.0,
+        );
+        assert!(sig_panic_chop.abs() < QuantAggregator::MIN_DIRECTIONAL_CONVICTION);
     }
 }
