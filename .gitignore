@@ -17,3 +17,8 @@
 .env.*
 *.log
 .DS_Store
+
+# Android build artifacts
+/android/build/
+/android/dist/
+/android/res/mipmap-*/
