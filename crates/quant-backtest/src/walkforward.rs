@@ -146,6 +146,7 @@ pub struct FoldReport {
     pub buy_and_hold_pct: f64,
     pub baseline_perp: StrategyMetrics,
     pub ml_gbdt_perp: StrategyMetrics,
+    pub ml_gbdt_maker: StrategyMetrics,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -160,9 +161,14 @@ pub struct WalkForwardReport {
     pub oos_ml_gbdt_perp: StrategyMetrics,
     /// Fee sensitivity for ML-GBDT OOS: 20 bps (Spot), 11 bps (Perp Taker), 4 bps (Perp Maker), 0 bps (Gross)
     pub fee_sensitivity: Vec<StrategyMetrics>,
-    /// Mean causal payoff realization ratios across folds at 11 bps `[LowVolRange, DirectionalTrend, HighVolPanic]`
+    /// Mean causal payoff realization ratios across folds `[LowVolRange, DirectionalTrend, HighVolPanic]`
     pub payoff_calibration: PayoffCalibration,
-    pub verdict: String, // "GO" or "NO-GO"
+    /// Mean feature-group importance across folds: `[flow, deriv, regime, structure]`
+    pub group_importance: [f64; 4],
+    /// Separate strict fold-level gate summary at 4 bps Perp Maker (`PF >= 1.15`, `Sharpe >= 1.0`, `>= majority` folds, Brier < Baseline)
+    pub maker_passing_folds: usize,
+    pub maker_verdict: String, // "GO" or "NO-GO"
+    pub verdict: String, // "GO" or "NO-GO" (strict 11 bps Perp Taker gate)
     pub verdict_reasons: Vec<String>,
 }
 
@@ -216,7 +222,9 @@ pub fn run_purged_walk_forward(
     let mut oos_base_probs: Vec<f64> = Vec::new();
     let mut oos_calibs: Vec<PayoffCalibration> = Vec::new();
     let mut fold_calibs: Vec<PayoffCalibration> = Vec::new();
+    let mut fold_importances: Vec<[f64; 4]> = Vec::new();
     let mut last_artifact = None;
+    let maker_min_ev = (wf_cfg.min_ev_bps * 0.6).min(3.0);
 
     for f in 0..num_folds {
         let test_start = init_train + purge_samples + f * fold_test_len;
@@ -274,6 +282,16 @@ pub fn run_purged_walk_forward(
             wf_cfg.max_perm_entropy,
             horizon_mins,
         );
+        let ml_gbdt_maker = evaluate_strategy(
+            "ML-GBDT @ 4 bps (Maker)",
+            test_slice,
+            &ml_probs,
+            &test_calibs,
+            4.0,
+            maker_min_ev,
+            wf_cfg.max_perm_entropy,
+            horizon_mins,
+        );
 
         for (i, s) in test_slice.iter().enumerate() {
             oos_samples.push(s);
@@ -282,6 +300,7 @@ pub fn run_purged_walk_forward(
             oos_calibs.push(calib);
         }
         fold_calibs.push(calib);
+        fold_importances.push(artifact.group_importance);
 
         folds.push(FoldReport {
             fold_idx: f + 1,
@@ -291,6 +310,7 @@ pub fn run_purged_walk_forward(
             buy_and_hold_pct: bh_pct,
             baseline_perp,
             ml_gbdt_perp,
+            ml_gbdt_maker,
         });
         last_artifact = Some(artifact);
     }
@@ -342,8 +362,20 @@ pub fn run_purged_walk_forward(
         horizon_mins,
     );
 
+    let mean_group_importance = if fold_importances.is_empty() {
+        final_artifact.group_importance
+    } else {
+        let k = fold_importances.len() as f64;
+        let mut avg = [0.0_f64; 4];
+        for imp in &fold_importances {
+            for j in 0..4 {
+                avg[j] += imp[j] / k;
+            }
+        }
+        avg
+    };
+
     // Fee breakeven sensitivity sweep on OOS ML-GBDT using the same causal `label_y_perp`-conditioned payoff ratios
-    let maker_min_ev = (wf_cfg.min_ev_bps * 0.6).min(3.0);
     let fee_tiers: [(&str, f64, f64); 7] = [
         ("ML-GBDT @ 20 bps (Spot)", 20.0, wf_cfg.min_ev_bps),
         ("ML-GBDT @ 11 bps (Perp Taker)", 11.0, wf_cfg.min_ev_bps),
@@ -353,7 +385,7 @@ pub fn run_purged_walk_forward(
         ("ML-GBDT @ 2 bps (VIP Maker)", 2.0, 1.0),
         ("ML-GBDT @ 0 bps (Gross)", 0.0, 0.0),
     ];
-    let fee_sensitivity = fee_tiers
+    let fee_sensitivity: Vec<StrategyMetrics> = fee_tiers
         .iter()
         .map(|&(name, cost_bps, min_ev)| {
             evaluate_strategy(
@@ -410,6 +442,36 @@ pub fn run_purged_walk_forward(
         ));
     }
 
+    let maker_passing_folds = folds
+        .iter()
+        .filter(|f| f.ml_gbdt_maker.profit_factor >= 1.15 && f.ml_gbdt_maker.sharpe >= 1.0)
+        .count();
+    let oos_ml_maker = fee_sensitivity
+        .iter()
+        .find(|m| (m.cost_bps - 4.0).abs() < 0.1);
+    let oos_base_maker = evaluate_strategy(
+        "Baseline-1 @ 4 bps",
+        &oos_owned,
+        &oos_base_probs,
+        &oos_calibs,
+        4.0,
+        maker_min_ev,
+        wf_cfg.max_perm_entropy,
+        horizon_mins,
+    );
+    let maker_go = oos_ml_maker.is_some_and(|m| {
+        m.profit_factor >= 1.15
+            && m.sharpe >= 1.0
+            && maker_passing_folds >= majority_needed
+            && m.brier_score <= oos_base_maker.brier_score
+            && m.sharpe > oos_base_maker.sharpe
+    });
+    let maker_verdict = if maker_go {
+        "GO".to_string()
+    } else {
+        "NO-GO".to_string()
+    };
+
     let verdict = if reasons.is_empty() {
         reasons.push(format!(
             "Пройдены все гейты: OOS PF={:.2}, Sharpe={:.2}, Brier={:.4} < Baseline {:.4}",
@@ -434,6 +496,9 @@ pub fn run_purged_walk_forward(
             oos_ml_gbdt_perp,
             fee_sensitivity,
             payoff_calibration: mean_payoff_calib,
+            group_importance: mean_group_importance,
+            maker_passing_folds,
+            maker_verdict,
             verdict,
             verdict_reasons: reasons,
         },
@@ -695,12 +760,23 @@ pub fn format_markdown_report(r: &WalkForwardReport) -> String {
     }
 
     let pc = r.payoff_calibration.by_regime;
+    let gi = r.group_importance;
     s.push_str(&format!(
-        "\n- Causal Payoff Realization (mean across folds @ 11 bps): Range=({:.2} TP / {:.2} SL), Trend=({:.2} TP / {:.2} SL), Panic=({:.2} TP / {:.2} SL)\n",
+        "\n- Causal Payoff Realization (mean across folds): Range=({:.2} TP / {:.2} SL), Trend=({:.2} TP / {:.2} SL), Panic=({:.2} TP / {:.2} SL)\n",
         pc[0].0, pc[0].1, pc[1].0, pc[1].1, pc[2].0, pc[2].1
     ));
+    s.push_str(&format!(
+        "- Mean Group Importance `[flow, deriv, regime, structure]`: `[{:.1}%, {:.1}%, {:.1}%, {:.1}%]`\n",
+        gi[0] * 100.0, gi[1] * 100.0, gi[2] * 100.0, gi[3] * 100.0
+    ));
+    s.push_str(&format!(
+        "- Maker Gate (4 bps): **`{}`** ({}/{} folds passing PF>=1.15 & Sharpe>=1.0)\n",
+        r.maker_verdict,
+        r.maker_passing_folds,
+        r.folds.len()
+    ));
 
-    s.push_str(&format!("\n**VERDICT: `{}`**\n", r.verdict));
+    s.push_str(&format!("\n**VERDICT (11 bps Taker): `{}`**\n", r.verdict));
     for reason in &r.verdict_reasons {
         s.push_str(&format!("- {}\n", reason));
     }

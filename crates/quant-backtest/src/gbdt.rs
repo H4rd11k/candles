@@ -215,7 +215,7 @@ pub fn train_gbdt(samples: &[CausalSample], cfg: &GbdtTrainConfig) -> GbdtArtifa
         })
         .collect();
     let cal_y: Vec<f64> = cal_slice.iter().map(|s| s.label_y_perp).collect();
-    let (cand_a, cand_b) = fit_platt_scaling(&raw_cal, &cal_y);
+    let (cand_a, cand_b) = fit_platt_scaling(&raw_cal, &cal_y, overlap);
     let raw_brier = brier_for_platt(&raw_cal, &cal_y, 1.0, 0.0);
     let cal_brier = brier_for_platt(&raw_cal, &cal_y, cand_a, cand_b);
     let (platt_a, platt_b, val_brier) = if cal_brier < raw_brier {
@@ -549,18 +549,21 @@ fn feature_target_corr(samples: &[CausalSample], feat_idx: usize) -> f64 {
 }
 
 /// Fits L2-regularized Platt scaling `p = sigmoid(a * raw_margin + b)` via Newton-Raphson.
-fn fit_platt_scaling(raw_margins: &[f64], labels: &[f64]) -> (f64, f64) {
+/// Scales the L2 prior penalty by `overlap_bars` so overlapping multi-hour labels do not
+/// overfit `(a, b)` to a small number of independent calibration windows.
+fn fit_platt_scaling(raw_margins: &[f64], labels: &[f64], overlap_bars: usize) -> (f64, f64) {
     if raw_margins.len() < 20 {
         return (1.0, 0.0);
     }
     let mut a = 1.0_f64;
     let mut b = 0.0_f64;
-    let l2 = 5.0_f64;
     let n = raw_margins.len() as f64;
+    let n_eff = (n / (overlap_bars.max(1) as f64)).max(20.0);
+    let l2_per_sample = 5.0_f64 / n_eff;
 
     for _ in 0..25 {
-        let (mut g_a, mut g_b) = (l2 * (a - 1.0) / n, l2 * b / n);
-        let (mut h_aa, mut h_ab, mut h_bb) = (l2 / n, 0.0, l2 / n);
+        let (mut g_a, mut g_b) = (l2_per_sample * (a - 1.0), l2_per_sample * b);
+        let (mut h_aa, mut h_ab, mut h_bb) = (l2_per_sample, 0.0, l2_per_sample);
 
         for (&m, &y) in raw_margins.iter().zip(labels.iter()) {
             let p = sigmoid(a * m + b);
