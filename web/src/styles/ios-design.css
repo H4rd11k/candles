@@ -1016,6 +1016,50 @@ button:disabled {
   .pill-label-hide-sm {
     display: none;
   }
+
+  .search-pill-btn {
+    min-inline-size: 38px;
+    padding: 0 9px;
+    justify-content: center;
+  }
+
+  .bar-actions {
+    gap: 5px;
+  }
+
+  .brand-ticker-btn {
+    max-inline-size: 100%;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+}
+
+@media (max-width: 430px) {
+  .dynamic-bar {
+    padding: 5px 6px 5px 10px;
+    gap: 5px;
+  }
+
+  .bar-actions {
+    gap: 4px;
+  }
+
+  .bar-actions .pill-btn {
+    min-block-size: 36px;
+    padding: 0 8px;
+    font-size: 11.5px;
+  }
+
+  .bar-actions .pill-btn.icon-only,
+  .bar-actions .search-pill-btn {
+    min-inline-size: 36px;
+    min-block-size: 36px;
+    padding: 0;
+  }
+
+  .brand-latency-hide-sm {
+    display: none;
+  }
 }
 
 @media (max-width: 520px) {

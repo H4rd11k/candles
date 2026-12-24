@@ -150,7 +150,7 @@ export const TopDynamicBar: React.FC<Props> = React.memo(({
           ) : (
             <span style={{ display: 'inline-flex', alignItems: 'baseline', gap: 6 }}>
               <strong style={{ fontSize: 14.5, letterSpacing: '-0.025em' }}>QuantPulse</strong>
-              <span className="tabular" style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>
+              <span className="tabular brand-latency-hide-sm" style={{ fontSize: 10.5, color: 'var(--text-secondary)' }}>
                 {!wsConnected
                   ? 'сеть…'
                   : feedStatus === 'stale'
@@ -212,7 +212,7 @@ export const TopDynamicBar: React.FC<Props> = React.memo(({
         {/* Multi-Venue Search Button (Bybit v5 Linear + OKX v5 Swap) */}
         <button
           type="button"
-          className={`pill-btn ${activeDynamicKey ? 'primary' : ''}`}
+          className={`pill-btn search-pill-btn ${activeDynamicKey ? 'primary' : ''}`}
           onClick={() => {
             triggerHaptic('light');
             onOpenSearch();
@@ -221,7 +221,7 @@ export const TopDynamicBar: React.FC<Props> = React.memo(({
           title="Поиск по каталогу Bybit Linear + OKX Swap (SUI, NOT, DOGE, PEPE...)"
         >
           <Search size={14} />
-          <span>
+          <span className="pill-label-hide-sm">
             {activeDynamicKey
               ? `${
                   activeDynamicKey.venue === 'OkxSwap'

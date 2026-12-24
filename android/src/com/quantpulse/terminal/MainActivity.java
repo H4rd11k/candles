@@ -5,11 +5,14 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.DialogInterface;
 import android.graphics.Color;
+import android.graphics.Insets;
+import android.os.Build;
 import android.os.Bundle;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowInsets;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
@@ -72,25 +75,42 @@ public class MainActivity extends Activity {
         root.addView(webView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // Compact floating settings pill (top-right, long-press or tap for server URL)
+        // Compact floating settings pill (bottom-right above tab bar, never overlaps status bar)
         TextView cfgBtn = new TextView(this);
         cfgBtn.setText("⚙");
-        cfgBtn.setTextColor(Color.parseColor("#94A3B8"));
-        cfgBtn.setTextSize(15f);
-        cfgBtn.setPadding(18, 10, 18, 10);
-        cfgBtn.setBackgroundColor(Color.parseColor("#660D1422"));
+        cfgBtn.setTextColor(Color.parseColor("#E2E8F0"));
+        cfgBtn.setTextSize(14f);
+        cfgBtn.setPadding(16, 8, 16, 8);
+        cfgBtn.setBackgroundColor(Color.parseColor("#880D1422"));
         cfgBtn.setOnClickListener(v -> showServerConfigDialog());
         FrameLayout.LayoutParams cfgLp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        cfgLp.gravity = Gravity.TOP | Gravity.END;
-        cfgLp.topMargin = 10;
-        cfgLp.rightMargin = 10;
+        cfgLp.gravity = Gravity.BOTTOM | Gravity.END;
+        cfgLp.bottomMargin = 190;
+        cfgLp.rightMargin = 14;
         root.addView(cfgBtn, cfgLp);
 
         errorOverlay = buildErrorOverlay();
         errorOverlay.setVisibility(View.GONE);
         root.addView(errorOverlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // Respect Android system bars & display cutouts so status bar icons remain legible
+        // on dark #080C14 backdrop and web header / gear button never collide with clock/battery.
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Insets bars = insets.getInsets(
+                        WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+            } else {
+                v.setPadding(
+                        insets.getSystemWindowInsetLeft(),
+                        insets.getSystemWindowInsetTop(),
+                        insets.getSystemWindowInsetRight(),
+                        insets.getSystemWindowInsetBottom());
+            }
+            return insets;
+        });
 
         setContentView(root);
         loadTerminal();
