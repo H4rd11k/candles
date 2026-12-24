@@ -14,10 +14,33 @@ function getUsdFormatter(digits: number): Intl.NumberFormat {
   return fmt;
 }
 
+/** Adaptive decimal precision for BTC ($47k) down to micro-cap altcoins ($0.000012). */
+export function priceDecimals(price: number, explicitPrecision?: number): number {
+  if (
+    typeof explicitPrecision === 'number' &&
+    Number.isFinite(explicitPrecision) &&
+    explicitPrecision >= 0
+  ) {
+    return Math.min(8, Math.max(0, Math.round(explicitPrecision)));
+  }
+  const abs = Math.abs(price);
+  if (!Number.isFinite(abs) || abs === 0) return 2;
+  if (abs >= 1000) return 2;
+  if (abs >= 10) return 3;
+  if (abs >= 1) return 4;
+  if (abs >= 0.01) return 5;
+  return 6;
+}
+
 export function fmtUsd(value: number, digits = 2): string {
   if (!Number.isFinite(value)) return '$0.00';
-  const clean = Math.abs(value) < Math.pow(10, -(digits + 1)) ? 0 : value;
-  return '$' + getUsdFormatter(digits).format(clean);
+  const d = Math.min(8, Math.max(0, Math.round(digits)));
+  const clean = Math.abs(value) < Math.pow(10, -(d + 1)) ? 0 : value;
+  return '$' + getUsdFormatter(d).format(clean);
+}
+
+export function fmtPrice(value: number, explicitPrecision?: number): string {
+  return fmtUsd(value, priceDecimals(value, explicitPrecision));
 }
 
 export function fmtSigned(value: number, digits = 2): string {
@@ -35,6 +58,10 @@ export function fmtCompact(value: number, digits = 1): string {
   if (abs >= 1_000_000) return `${sign}${(abs / 1_000_000).toFixed(digits)}M`;
   if (abs >= 1_000) return `${sign}${(abs / 1_000).toFixed(digits)}K`;
   return `${sign}${abs.toFixed(digits)}`;
+}
+
+export function shortSymbolName(symbol: string): string {
+  return symbol.replace(/-USDT$/i, '').replace(/USDT$/i, '');
 }
 
 export const SIZE_LABEL_RU: Record<WidgetSize, string> = {

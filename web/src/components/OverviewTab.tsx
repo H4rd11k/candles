@@ -8,7 +8,7 @@ import type {
   TabId,
   WidgetKind,
 } from '../types/quant';
-import { fmtSigned, fmtUsd, SIZE_LABEL_RU } from '../utils/format';
+import { fmtPrice, fmtSigned, priceDecimals, shortSymbolName, SIZE_LABEL_RU } from '../utils/format';
 import { triggerHaptic } from '../utils/motion';
 import { AnimatedNumber, SlotNumber } from './AnimatedNumber';
 import { PriceConeCanvas } from './canvases';
@@ -82,7 +82,7 @@ export const OverviewTab: React.FC<Props> = React.memo(({
       ? 'signal-badge bear'
       : 'signal-badge';
 
-  const priceDigits = sym.price > 100 ? 2 : 3;
+  const priceDigits = priceDecimals(sym.price, sym.pricePrecision);
   const pressureScale = Math.max(-1, Math.min(1, sym.directionalPressure / 100));
   const stressScale = Math.max(0.02, Math.min(1, sym.stressIndex / 100));
 
@@ -101,7 +101,24 @@ export const OverviewTab: React.FC<Props> = React.memo(({
         >
           <div style={{ flex: '1 1 280px', minInlineSize: 0 }}>
             <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 7, marginBottom: 8 }}>
-              <span className="kicker">{sym.symbol} · СПОТ + ФЬЮЧЕРСЫ</span>
+              <span className="kicker">
+                {sym.symbol} · {sym.venueLabel ?? 'СПОТ + ФЬЮЧЕРСЫ'}
+              </span>
+              {sym.venueLabel && (
+                <span
+                  style={{
+                    fontSize: 10,
+                    fontWeight: 800,
+                    padding: '2px 8px',
+                    borderRadius: 999,
+                    background: 'rgba(10, 132, 255, 0.16)',
+                    color: 'var(--ios-cyan)',
+                    letterSpacing: '0.03em',
+                  }}
+                >
+                  {sym.venueLabel}
+                </span>
+              )}
               <span className={regimeBadgeClass}>{sym.regimeLabel}</span>
             </div>
 
@@ -109,7 +126,7 @@ export const OverviewTab: React.FC<Props> = React.memo(({
               <div style={{ fontSize: 'var(--fs-hero)', fontWeight: 800, letterSpacing: '-0.035em' }}>
                 <SlotNumber
                   value={sym.price}
-                  format={(v) => fmtUsd(v, priceDigits)}
+                  format={(v) => fmtPrice(v, priceDigits)}
                   resetKey={sym.symbol}
                 />
               </div>
@@ -124,7 +141,7 @@ export const OverviewTab: React.FC<Props> = React.memo(({
                 <strong>
                   <AnimatedNumber
                     value={sym.orderbook.microprice}
-                    format={(v) => fmtUsd(v, priceDigits)}
+                    format={(v) => fmtPrice(v, priceDigits)}
                     resetKey={sym.symbol}
                   />
                 </strong>
@@ -137,7 +154,7 @@ export const OverviewTab: React.FC<Props> = React.memo(({
                 <strong>
                   <AnimatedNumber
                     value={sym.regime.vwap}
-                    format={(v) => fmtUsd(v, priceDigits)}
+                    format={(v) => fmtPrice(v, priceDigits)}
                     resetKey={sym.symbol}
                   />
                 </strong>
@@ -427,7 +444,7 @@ export const OverviewTab: React.FC<Props> = React.memo(({
                 key={w.id}
                 type="button"
                 className="mini-widget-tile"
-                onClick={() => onNavigate(KIND_TO_TAB[w.kind], target.symbol)}
+                onClick={() => onNavigate(KIND_TO_TAB[w.kind], target.symbol as SymbolCode)}
               >
                 <div
                   style={{
@@ -439,7 +456,7 @@ export const OverviewTab: React.FC<Props> = React.memo(({
                   }}
                 >
                   <span>
-                    {target.symbol.replace('USDT', '')} · {w.kind.toUpperCase()}
+                    {shortSymbolName(target.symbol)} · {w.kind.toUpperCase()}
                   </span>
                   <span className="tabular">{SIZE_LABEL_RU[w.size]}</span>
                 </div>
@@ -447,7 +464,7 @@ export const OverviewTab: React.FC<Props> = React.memo(({
                   {w.kind === 'price' && (
                     <AnimatedNumber
                       value={target.price}
-                      format={(v) => fmtUsd(v, target.price > 100 ? 1 : 3)}
+                      format={(v) => fmtPrice(v, target.pricePrecision)}
                       resetKey={w.id}
                     />
                   )}

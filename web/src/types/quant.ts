@@ -302,8 +302,60 @@ export interface StructureMetrics {
   features: StructureFeatures;
 }
 
+export type VenueId =
+  | 'BinanceSpot'
+  | 'BinancePerp'
+  | 'BybitLinear'
+  | 'BybitSpot'
+  | 'OkxSwap'
+  | 'TonDex';
+
+export interface InstrumentKey {
+  venue: VenueId;
+  symbol: string;
+}
+
+export interface SymbolCapabilities {
+  hasL2Book: boolean;
+  hasDerivatives: boolean;
+  fundingIntervalHours: number;
+  pricePrecision: number;
+}
+
+export interface InstrumentMeta {
+  key: InstrumentKey;
+  rawExchangeSymbol: string;
+  priceScaleFactor: number;
+  tickSize: number;
+  capabilities: SymbolCapabilities;
+}
+
+export interface InstrumentAnalytics {
+  meta: InstrumentMeta;
+  price: number;
+  change24hPct: number;
+  lastTickMs: number;
+  candles: Candle[];
+  orderbook: OrderBookMetrics;
+  orderflow: OrderFlowMetrics;
+  regime: RegimeMetrics;
+  derivatives: DerivativesMetrics;
+  tailRisk: TailRiskMetrics;
+  directionalPressure: number;
+  stressIndex: number;
+  regimeLabel: string;
+  confidenceQuality: number;
+  attributions: FactorContribution[];
+  alerts: AnomalyAlert[];
+  decision: TradeDecision;
+  positionPlan: PositionPlan;
+  structure: StructureMetrics;
+}
+
 export interface SymbolAnalytics {
-  symbol: SymbolCode;
+  symbol: string;
+  venueLabel?: string;
+  pricePrecision?: number;
   price: number;
   change24hPct: number;
   candles: Candle[];

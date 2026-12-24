@@ -15,7 +15,7 @@ import type {
   PaperLedgerSnapshot,
   SymbolAnalytics,
 } from '../types/quant';
-import { fmtSigned, fmtUsd } from '../utils/format';
+import { fmtPrice, fmtSigned, fmtUsd, shortSymbolName } from '../utils/format';
 import { AnimatedNumber } from './AnimatedNumber';
 
 const PROFILE_OPTIONS: { value: ExecutionProfile; label: string }[] = [
@@ -52,6 +52,8 @@ export const DecisionPaperPanel: React.FC<{ sym: SymbolAnalytics }> = ({ sym }) 
 
   if (!d) return null;
 
+  const isPaperSupported = !sym.venueLabel;
+
   async function handleProfileChange(profile: ExecutionProfile) {
     setActionMsg(null);
     await fetch('/api/v1/decision/profile', {
@@ -68,8 +70,8 @@ export const DecisionPaperPanel: React.FC<{ sym: SymbolAnalytics }> = ({ sym }) 
       ? `\nQP Size: ${fmtUsd(qp.notionalUsd, 0)} (${qp.allocationPct.toFixed(1)}% · Risk ${fmtUsd(qp.riskToStopUsd, 0)} · Cap: ${qp.bindingConstraint})`
       : '';
     const text =
-      `${sym.symbol} ${sideRu} (${d.profile}, ${d.horizonMins}m)\n` +
-      `Entry: ${fmtUsd(d.entryPrice)} | SL: ${fmtUsd(d.stopLossPrice)} | TP: ${fmtUsd(d.takeProfitPrice)}\n` +
+      `${sym.symbol}${sym.venueLabel ? ` [${sym.venueLabel}]` : ''} ${sideRu} (${d.profile}, ${d.horizonMins}m)\n` +
+      `Entry: ${fmtPrice(d.entryPrice, sym.pricePrecision)} | SL: ${fmtPrice(d.stopLossPrice, sym.pricePrecision)} | TP: ${fmtPrice(d.takeProfitPrice, sym.pricePrecision)}\n` +
       `P(win): ${(d.pWin * 100).toFixed(1)}% | R:R: ${d.rewardRiskRatio.toFixed(2)} | EV_net: ${fmtSigned(d.evNetBps, 1)} bps (Costs: ${d.cost.totalCostBps.toFixed(1)} bps)${qpLine}`;
     try {
       await navigator.clipboard.writeText(text);
@@ -92,7 +94,7 @@ export const DecisionPaperPanel: React.FC<{ sym: SymbolAnalytics }> = ({ sym }) 
       const json = await res.json();
       if (res.ok) {
         setPaper(json);
-        setActionMsg(`Открыта Paper-позиция ${sym.symbol.replace('USDT', '')} (${d.action})`);
+        setActionMsg(`Открыта Paper-позиция ${shortSymbolName(sym.symbol)} (${d.action})`);
       } else {
         setActionMsg(json.error ?? 'Вход отклонен');
       }
@@ -271,14 +273,14 @@ export const DecisionPaperPanel: React.FC<{ sym: SymbolAnalytics }> = ({ sym }) 
           }}
         >
           <span>
-            Вход <strong>{fmtUsd(d.entryPrice)}</strong> ·{' '}
-            <span style={{ color: 'var(--ios-red)' }}>SL {fmtUsd(d.stopLossPrice)}</span> ·{' '}
-            <span style={{ color: 'var(--ios-green)' }}>TP {fmtUsd(d.takeProfitPrice)}</span>
+            Вход <strong>{fmtPrice(d.entryPrice, sym.pricePrecision)}</strong> ·{' '}
+            <span style={{ color: 'var(--ios-red)' }}>SL {fmtPrice(d.stopLossPrice, sym.pricePrecision)}</span> ·{' '}
+            <span style={{ color: 'var(--ios-green)' }}>TP {fmtPrice(d.takeProfitPrice, sym.pricePrecision)}</span>
           </span>
           {sym.structure && sym.structure.volumeProfile.poc > 0 && (
             <span style={{ color: 'var(--text-secondary)' }}>
-              POC <strong style={{ color: 'var(--ios-indigo)' }}>{fmtUsd(sym.structure.volumeProfile.poc)}</strong> · VA [
-              {fmtUsd(sym.structure.volumeProfile.val, 0)}..{fmtUsd(sym.structure.volumeProfile.vah, 0)}]
+              POC <strong style={{ color: 'var(--ios-indigo)' }}>{fmtPrice(sym.structure.volumeProfile.poc, sym.pricePrecision)}</strong> · VA [
+              {fmtPrice(sym.structure.volumeProfile.val, sym.pricePrecision)}..{fmtPrice(sym.structure.volumeProfile.vah, sym.pricePrecision)}]
               {sym.structure.isSqueeze && (
                 <strong style={{ color: 'var(--ios-amber)', marginLeft: 6 }}>
                   · SQUEEZE {(sym.structure.squeezeIntensity * 100).toFixed(0)}%
@@ -354,12 +356,14 @@ export const DecisionPaperPanel: React.FC<{ sym: SymbolAnalytics }> = ({ sym }) 
             <button
               type="button"
               className="pill-btn primary"
-              disabled={d.action === 'NoTrade' || busy}
+              disabled={!isPaperSupported || d.action === 'NoTrade' || busy}
               onClick={handleOpenPaper}
               title={
-                d.action === 'NoTrade'
+                !isPaperSupported
+                  ? 'Paper-портфель пока привязан к 4 базовым парам Binance. Используйте «Копировать план» для Bybit / TG Wallet.'
+                  : d.action === 'NoTrade'
                   ? 'Заблокировано Veto-фильтрами: дождитесь положительного EV_net'
-                  : 'Открыть виртуальную Paper-сделку на $1,000'
+                  : 'Открыть виртуальную Paper-сделку'
               }
             >
               <PlayCircle size={13} />

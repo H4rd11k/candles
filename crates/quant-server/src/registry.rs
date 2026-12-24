@@ -61,18 +61,24 @@ impl EngineRegistry {
         // 1. Live Bybit v5 Linear multiplexed WebSocket
         spawn_bybit_linear_stream(Arc::clone(self), cmd_rx);
 
-        // 2. Refresh 250-symbol Bybit Linear catalog + pin TON-USDT on boot
+        // 2. Refresh full Bybit Linear perpetual catalog + pin SUI-USDT on boot
         let reg_boot = Arc::clone(self);
         tokio::spawn(async move {
             let fresh = fetch_bybit_linear_instruments(&reg_boot.http_client).await;
             let count = fresh.len();
             *reg_boot.catalog.write().await = fresh;
-            info!("Bybit v5 Linear catalog loaded ({count} active USDT instruments)");
+            info!("Bybit v5 Linear catalog loaded ({count} active USDT perpetuals)");
 
-            if let Ok(ton) = Symbol::new("TON-USDT") {
-                let _ = reg_boot
-                    .ensure_subscribed(VenueId::BybitLinear, &ton, true)
-                    .await;
+            for sym_name in ["SUI-USDT", "TON-USDT", "XRP-USDT"] {
+                if let Ok(sym) = Symbol::new(sym_name) {
+                    if reg_boot
+                        .ensure_subscribed(VenueId::BybitLinear, &sym, true)
+                        .await
+                        .is_ok()
+                    {
+                        break;
+                    }
+                }
             }
         });
 

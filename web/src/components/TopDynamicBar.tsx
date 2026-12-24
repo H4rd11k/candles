@@ -6,20 +6,23 @@ import {
   Moon,
   Pause,
   Play,
+  Search,
   ShieldCheck,
   Sun,
   SunMoon,
 } from 'lucide-react';
-import type { FeedMode, FeedStatus, SymbolAnalytics, SymbolCode } from '../types/quant';
-import { fmtSigned, fmtUsd } from '../utils/format';
+import type { FeedMode, FeedStatus, InstrumentKey, SymbolAnalytics, SymbolCode } from '../types/quant';
+import { fmtPrice, fmtSigned, shortSymbolName } from '../utils/format';
 import { triggerHaptic } from '../utils/motion';
 import { useSlidingPill } from './AnimatedNumber';
 
 interface Props {
   symbols: SymbolAnalytics[];
   activeSymbol: SymbolCode;
+  activeDynamicKey: InstrumentKey | null;
   activeSymData: SymbolAnalytics | null;
   onSelectSymbol: (s: SymbolCode) => void;
+  onOpenSearch: () => void;
   mode: FeedMode;
   feedStatus?: FeedStatus;
   onChangeMode: (m: FeedMode) => void;
@@ -46,8 +49,10 @@ const MODE_OPTIONS: { value: FeedMode; short: string; label: string; desc: strin
 export const TopDynamicBar: React.FC<Props> = React.memo(({
   symbols,
   activeSymbol,
+  activeDynamicKey,
   activeSymData,
   onSelectSymbol,
+  onOpenSearch,
   mode,
   feedStatus,
   onChangeMode,
@@ -63,7 +68,7 @@ export const TopDynamicBar: React.FC<Props> = React.memo(({
   onTapTicker,
 }) => {
   const segRef = useRef<HTMLDivElement | null>(null);
-  const pill = useSlidingPill(segRef, activeSymbol);
+  const pill = useSlidingPill(segRef, activeDynamicKey ? '' : activeSymbol);
   const modeBtnRef = useRef<HTMLButtonElement | null>(null);
   const modePopRef = useRef<HTMLDivElement | null>(null);
 
@@ -126,10 +131,10 @@ export const TopDynamicBar: React.FC<Props> = React.memo(({
           {compactTicker && activeSymData ? (
             <span style={{ display: 'inline-flex', alignItems: 'baseline', gap: 6, minWidth: 0 }}>
               <strong style={{ fontSize: 13.5, letterSpacing: '-0.02em' }}>
-                {activeSymData.symbol.replace('USDT', '')}
+                {shortSymbolName(activeSymData.symbol)}
               </strong>
               <span className="tabular" style={{ fontSize: 13, fontWeight: 700 }}>
-                {fmtUsd(activeSymData.price, activeSymData.price > 100 ? 1 : 2)}
+                {fmtPrice(activeSymData.price, activeSymData.pricePrecision)}
               </span>
               <span
                 className="tabular"
@@ -169,7 +174,7 @@ export const TopDynamicBar: React.FC<Props> = React.memo(({
               role="group"
               aria-label="Выбор актива"
             >
-              {pill.ready && (
+              {pill.ready && !activeDynamicKey && (
                 <span
                   className="segmented-indicator"
                   aria-hidden="true"
@@ -178,29 +183,49 @@ export const TopDynamicBar: React.FC<Props> = React.memo(({
                   }}
                 />
               )}
-              {symbols.map((s) => (
-                <button
-                  key={s.symbol}
-                  type="button"
-                  className={`segmented-btn tabular ${s.symbol === activeSymbol ? 'active' : ''}`}
-                  aria-pressed={s.symbol === activeSymbol}
-                  onClick={() => {
-                    triggerHaptic('selection');
-                    onSelectSymbol(s.symbol);
-                  }}
-                >
-                  <span>{s.symbol.replace('USDT', '')}</span>
-                  <span style={{ color: s.change24hPct >= 0 ? 'var(--ios-green)' : 'var(--ios-red)' }}>
-                    {fmtSigned(s.change24hPct, 1)}%
-                  </span>
-                </button>
-              ))}
+              {symbols.map((s) => {
+                const isSelected = !activeDynamicKey && s.symbol === activeSymbol;
+                return (
+                  <button
+                    key={s.symbol}
+                    type="button"
+                    className={`segmented-btn tabular ${isSelected ? 'active' : ''}`}
+                    aria-pressed={isSelected}
+                    onClick={() => {
+                      triggerHaptic('selection');
+                      onSelectSymbol(s.symbol as SymbolCode);
+                    }}
+                  >
+                    <span>{shortSymbolName(s.symbol)}</span>
+                    <span style={{ color: s.change24hPct >= 0 ? 'var(--ios-green)' : 'var(--ios-red)' }}>
+                      {fmtSigned(s.change24hPct, 1)}%
+                    </span>
+                  </button>
+                );
+              })}
             </div>
           </div>
         )}
       </div>
 
       <div className="bar-actions">
+        {/* Multi-Venue Bybit v5 Search Button (240+ coins: TON, SUI, DOGE, PEPE...) */}
+        <button
+          type="button"
+          className={`pill-btn ${activeDynamicKey ? 'primary' : ''}`}
+          onClick={() => {
+            triggerHaptic('light');
+            onOpenSearch();
+          }}
+          aria-label="Поиск монет Bybit v5"
+          title="Поиск среди 240+ монет Bybit v5 (TON, SUI, DOGE, NOT, PEPE...)"
+        >
+          <Search size={14} />
+          <span>
+            {activeDynamicKey ? `BYBIT · ${shortSymbolName(activeDynamicKey.symbol)}` : 'Поиск · Bybit'}
+          </span>
+        </button>
+
         {/* Compact Soft Light Glass Popover Feed Mode Selector */}
         <button
           ref={modeBtnRef}

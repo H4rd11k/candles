@@ -71,68 +71,91 @@ pub fn default_bybit_catalog() -> Vec<InstrumentMeta> {
 }
 
 pub async fn fetch_bybit_linear_instruments(client: &reqwest::Client) -> Vec<InstrumentMeta> {
-    let url = "https://api.bybit.com/v5/market/instruments-info?category=linear&limit=250";
-    let Ok(resp) = client.get(url).send().await else {
-        return default_bybit_catalog();
-    };
-    if !resp.status().is_success() {
-        return default_bybit_catalog();
-    }
-    let Ok(val) = resp.json::<Value>().await else {
-        return default_bybit_catalog();
-    };
-    let Some(list) = val["result"]["list"].as_array() else {
-        return default_bybit_catalog();
-    };
+    let mut out = Vec::with_capacity(600);
+    let mut seen = std::collections::HashSet::with_capacity(600);
+    let mut cursor = String::new();
 
-    let mut out = Vec::with_capacity(list.len());
-    for item in list {
-        if item["status"].as_str() != Some("Trading") {
-            continue;
-        }
-        if item["quoteCoin"].as_str() != Some("USDT") {
-            continue;
-        }
-        let Some(raw) = item["symbol"].as_str() else {
-            continue;
-        };
-        let Ok(canon) = Symbol::from_exchange_pair(raw) else {
-            continue;
-        };
-        let tick_size = item["priceFilter"]["tickSize"]
-            .as_str()
-            .and_then(|s| s.parse::<f64>().ok())
-            .filter(|t| t.is_finite() && *t > 0.0)
-            .unwrap_or(0.0001);
-        let price_precision = item["priceScale"]
-            .as_str()
-            .and_then(|s| s.parse::<u8>().ok())
-            .unwrap_or(4)
-            .min(8);
-        let funding_mins = item["fundingInterval"].as_u64().unwrap_or(480);
-        let funding_hours = ((funding_mins / 60).clamp(1, 24)) as u8;
-        let price_scale_factor = if raw.starts_with("1000000") {
-            1_000_000.0
-        } else if raw.starts_with("10000") {
-            10_000.0
-        } else if raw.starts_with("1000") {
-            1_000.0
+    for _page in 0..5 {
+        let url = if cursor.is_empty() {
+            "https://api.bybit.com/v5/market/instruments-info?category=linear&limit=1000".to_string()
         } else {
-            1.0
+            format!(
+                "https://api.bybit.com/v5/market/instruments-info?category=linear&limit=1000&cursor={cursor}"
+            )
+        };
+        let Ok(resp) = client.get(&url).send().await else {
+            break;
+        };
+        if !resp.status().is_success() {
+            break;
+        }
+        let Ok(val) = resp.json::<Value>().await else {
+            break;
+        };
+        let Some(list) = val["result"]["list"].as_array() else {
+            break;
         };
 
-        out.push(InstrumentMeta {
-            key: InstrumentKey::new(VenueId::BybitLinear, canon),
-            raw_exchange_symbol: raw.to_string(),
-            price_scale_factor,
-            tick_size,
-            capabilities: SymbolCapabilities {
-                has_l2_book: true,
-                has_derivatives: true,
-                funding_interval_hours: funding_hours,
-                price_precision,
-            },
-        });
+        for item in list {
+            if item["status"].as_str() != Some("Trading") {
+                continue;
+            }
+            if item["contractType"].as_str() != Some("LinearPerpetual") {
+                continue;
+            }
+            if item["quoteCoin"].as_str() != Some("USDT") {
+                continue;
+            }
+            let Some(raw) = item["symbol"].as_str() else {
+                continue;
+            };
+            if !seen.insert(raw.to_string()) {
+                continue;
+            }
+            let Ok(canon) = Symbol::from_exchange_pair(raw) else {
+                continue;
+            };
+            let tick_size = item["priceFilter"]["tickSize"]
+                .as_str()
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|t| t.is_finite() && *t > 0.0)
+                .unwrap_or(0.0001);
+            let price_precision = item["priceScale"]
+                .as_str()
+                .and_then(|s| s.parse::<u8>().ok())
+                .unwrap_or(4)
+                .min(8);
+            let funding_mins = item["fundingInterval"].as_u64().unwrap_or(480);
+            let funding_hours = ((funding_mins / 60).clamp(1, 24)) as u8;
+            let price_scale_factor = if raw.starts_with("1000000") {
+                1_000_000.0
+            } else if raw.starts_with("10000") {
+                10_000.0
+            } else if raw.starts_with("1000") {
+                1_000.0
+            } else {
+                1.0
+            };
+
+            out.push(InstrumentMeta {
+                key: InstrumentKey::new(VenueId::BybitLinear, canon),
+                raw_exchange_symbol: raw.to_string(),
+                price_scale_factor,
+                tick_size,
+                capabilities: SymbolCapabilities {
+                    has_l2_book: true,
+                    has_derivatives: true,
+                    funding_interval_hours: funding_hours,
+                    price_precision,
+                },
+            });
+        }
+
+        let next = val["result"]["nextPageCursor"].as_str().unwrap_or("").trim();
+        if next.is_empty() {
+            break;
+        }
+        cursor = next.to_string();
     }
 
     if out.is_empty() {

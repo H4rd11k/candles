@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import { useSlidingPill } from './components/AnimatedNumber';
+import { AssetSearchSheet } from './components/AssetSearchSheet';
 import { CrossRiskTab } from './components/CrossRiskTab';
 import { MicrostructureTab } from './components/MicrostructureTab';
 import { OverviewTab } from './components/OverviewTab';
@@ -23,13 +24,16 @@ import { DEFAULT_VAULT_DATA, saveWithActiveKey } from './crypto/vault';
 import type {
   FeedMode,
   HomeWidgetConfig,
+  InstrumentAnalytics,
+  InstrumentKey,
+  InstrumentMeta,
   MarketStatePayload,
   SymbolAnalytics,
   SymbolCode,
   TabId,
   VaultData,
 } from './types/quant';
-import { fmtSigned } from './utils/format';
+import { fmtSigned, shortSymbolName } from './utils/format';
 import { runDirectionalViewTransition, triggerHaptic } from './utils/motion';
 import {
   loadCachedSnapshot,
@@ -100,10 +104,11 @@ class TerminalErrorBoundary extends React.Component<
 const MobileAssetRail: React.FC<{
   symbols: SymbolAnalytics[];
   activeSymbol: SymbolCode;
+  isDynamicActive: boolean;
   onSelect: (s: SymbolCode) => void;
-}> = React.memo(({ symbols, activeSymbol, onSelect }) => {
+}> = React.memo(({ symbols, activeSymbol, isDynamicActive, onSelect }) => {
   const segRef = useRef<HTMLDivElement | null>(null);
-  const pill = useSlidingPill(segRef, activeSymbol);
+  const pill = useSlidingPill(segRef, isDynamicActive ? '' : activeSymbol);
 
   if (symbols.length === 0) return null;
 
@@ -115,7 +120,7 @@ const MobileAssetRail: React.FC<{
         role="group"
         aria-label="Быстрый выбор актива"
       >
-        {pill.ready && (
+        {pill.ready && !isDynamicActive && (
           <span
             className="segmented-indicator"
             aria-hidden="true"
@@ -124,28 +129,31 @@ const MobileAssetRail: React.FC<{
             }}
           />
         )}
-        {symbols.map((s) => (
-          <button
-            key={s.symbol}
-            type="button"
-            className={`segmented-btn tabular ${s.symbol === activeSymbol ? 'active' : ''}`}
-            aria-pressed={s.symbol === activeSymbol}
-            onClick={() => {
-              triggerHaptic('selection');
-              onSelect(s.symbol);
-            }}
-          >
-            <span>{s.symbol.replace('USDT', '')}</span>
-            <span
-              style={{
-                fontSize: 10,
-                color: s.change24hPct >= 0 ? 'var(--ios-green)' : 'var(--ios-red)',
+        {symbols.map((s) => {
+          const isSelected = !isDynamicActive && s.symbol === activeSymbol;
+          return (
+            <button
+              key={s.symbol}
+              type="button"
+              className={`segmented-btn tabular ${isSelected ? 'active' : ''}`}
+              aria-pressed={isSelected}
+              onClick={() => {
+                triggerHaptic('selection');
+                onSelect(s.symbol as SymbolCode);
               }}
             >
-              {fmtSigned(s.change24hPct, 1)}%
-            </span>
-          </button>
-        ))}
+              <span>{shortSymbolName(s.symbol)}</span>
+              <span
+                style={{
+                  fontSize: 10,
+                  color: s.change24hPct >= 0 ? 'var(--ios-green)' : 'var(--ios-red)',
+                }}
+              >
+                {fmtSigned(s.change24hPct, 1)}%
+              </span>
+            </button>
+          );
+        })}
       </div>
     </div>
   );
@@ -187,6 +195,8 @@ const TerminalApp: React.FC = () => {
   const [vaultData, setVaultData] = useState<VaultData>(DEFAULT_VAULT_DATA);
   const [vaultKey, setVaultKey] = useState<CryptoKey | null>(null);
   const [vaultSalt, setVaultSalt] = useState<Uint8Array | null>(null);
+  const [activeDynamicKey, setActiveDynamicKey] = useState<InstrumentKey | null>(null);
+  const [dynamicAnalytics, setDynamicAnalytics] = useState<InstrumentAnalytics | null>(null);
 
   const pausedRef = useRef(paused);
   pausedRef.current = paused;
@@ -199,6 +209,7 @@ const TerminalApp: React.FC = () => {
   const mainRef = useRef<HTMLElement | null>(null);
   const sentinelRef = useRef<HTMLDivElement | null>(null);
   const securityDialogRef = useRef<HTMLDialogElement | null>(null);
+  const searchDialogRef = useRef<HTMLDialogElement | null>(null);
   const forceReconnectRef = useRef<(() => void) | null>(null);
 
   const showToast = useCallback((text: string) => {
@@ -512,10 +523,60 @@ const TerminalApp: React.FC = () => {
     };
   }, [vaultKey]);
 
+  // Live polling for active dynamic Bybit v5 instrument (on-demand DashMap registry)
+  useEffect(() => {
+    if (!activeDynamicKey) return;
+    let alive = true;
+    const url = `/api/v1/instrument/${activeDynamicKey.venue}/${encodeURIComponent(activeDynamicKey.symbol)}`;
+
+    const fetchDynamic = () => {
+      if (!alive || pausedRef.current || document.hidden) return;
+      fetch(url)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data: InstrumentAnalytics | null) => {
+          if (alive && data) {
+            setDynamicAnalytics(data);
+          }
+        })
+        .catch(() => {});
+    };
+
+    fetchDynamic();
+    const id = window.setInterval(fetchDynamic, 900);
+    const onVis = () => {
+      if (document.visibilityState === 'visible') fetchDynamic();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      alive = false;
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [activeDynamicKey]);
+
+  const handleSelectBinanceSymbol = useCallback((s: SymbolCode) => {
+    setActiveDynamicKey(null);
+    setDynamicAnalytics(null);
+    setActiveSymbol(s);
+  }, []);
+
+  const handleSelectDynamicInstrument = useCallback((meta: InstrumentMeta) => {
+    setActiveDynamicKey((prev) => {
+      if (!prev || prev.venue !== meta.key.venue || prev.symbol !== meta.key.symbol) {
+        setDynamicAnalytics(null);
+      }
+      return meta.key;
+    });
+  }, []);
+
   const switchTab = useCallback(
     (next: TabId, nextSymbol?: SymbolCode) => {
-      if (nextSymbol && nextSymbol !== activeSymbol) {
-        setActiveSymbol(nextSymbol);
+      if (nextSymbol) {
+        setActiveDynamicKey(null);
+        setDynamicAnalytics(null);
+        if (nextSymbol !== activeSymbol) {
+          setActiveSymbol(nextSymbol);
+        }
       }
       if (next === activeTab) return;
       triggerHaptic('selection');
@@ -579,6 +640,7 @@ const TerminalApp: React.FC = () => {
     []
   );
   const onOpenSecurity = useCallback(() => securityDialogRef.current?.showModal(), []);
+  const onOpenSearch = useCallback(() => searchDialogRef.current?.showModal(), []);
   const onTapTicker = useCallback(() => {
     if (activeTab !== 'overview') {
       switchTab('overview');
@@ -597,8 +659,41 @@ const TerminalApp: React.FC = () => {
     setVaultSalt(null);
   }, []);
 
+  const dynamicSym: SymbolAnalytics | null = useMemo(() => {
+    if (!dynamicAnalytics) return null;
+    const venueLabel =
+      dynamicAnalytics.meta.key.venue === 'BybitLinear'
+        ? 'BYBIT PERP'
+        : dynamicAnalytics.meta.key.venue;
+    return {
+      symbol: dynamicAnalytics.meta.key.symbol,
+      venueLabel,
+      pricePrecision: dynamicAnalytics.meta.capabilities.pricePrecision,
+      price: dynamicAnalytics.price,
+      change24hPct: dynamicAnalytics.change24hPct,
+      candles: dynamicAnalytics.candles,
+      orderbook: dynamicAnalytics.orderbook,
+      orderflow: dynamicAnalytics.orderflow,
+      regime: dynamicAnalytics.regime,
+      derivatives: dynamicAnalytics.derivatives,
+      tailRisk: dynamicAnalytics.tailRisk,
+      directionalPressure: dynamicAnalytics.directionalPressure,
+      stressIndex: dynamicAnalytics.stressIndex,
+      regimeLabel: dynamicAnalytics.regimeLabel,
+      confidenceQuality: dynamicAnalytics.confidenceQuality,
+      attributions: dynamicAnalytics.attributions,
+      alerts: dynamicAnalytics.alerts,
+      decision: dynamicAnalytics.decision,
+      positionPlan: dynamicAnalytics.positionPlan,
+      structure: dynamicAnalytics.structure,
+    };
+  }, [dynamicAnalytics]);
+
   const activeSym =
-    market?.symbols.find((s) => s.symbol === activeSymbol) ?? market?.symbols[0] ?? null;
+    (activeDynamicKey ? dynamicSym : null) ??
+    market?.symbols.find((s) => s.symbol === activeSymbol) ??
+    market?.symbols[0] ??
+    null;
   const activeTabIdx = Math.max(0, TAB_ITEMS.findIndex((t) => t.id === activeTab));
   const showCompactTicker = scrolledPastHero || activeTab !== 'overview';
 
@@ -627,8 +722,10 @@ const TerminalApp: React.FC = () => {
       <TopDynamicBar
         symbols={market?.symbols ?? []}
         activeSymbol={activeSymbol}
+        activeDynamicKey={activeDynamicKey}
         activeSymData={activeSym}
-        onSelectSymbol={setActiveSymbol}
+        onSelectSymbol={handleSelectBinanceSymbol}
+        onOpenSearch={onOpenSearch}
         mode={market?.mode ?? 'Live'}
         feedStatus={market?.feedStatus}
         onChangeMode={changeMode}
@@ -667,7 +764,8 @@ const TerminalApp: React.FC = () => {
       <MobileAssetRail
         symbols={market?.symbols ?? []}
         activeSymbol={activeSymbol}
-        onSelect={setActiveSymbol}
+        isDynamicActive={activeDynamicKey !== null}
+        onSelect={handleSelectBinanceSymbol}
       />
 
       {/* Scroll sentinel to trigger TopDynamicBar compact ticker morph */}
@@ -747,6 +845,16 @@ const TerminalApp: React.FC = () => {
         onUnlock={onUnlockVault}
         onLock={onLockVault}
         onUpdateVaultData={updateVaultData}
+      />
+
+      <AssetSearchSheet
+        dialogRef={searchDialogRef}
+        activeDynamicKey={activeDynamicKey}
+        onSelectInstrument={handleSelectDynamicInstrument}
+        onClearDynamic={() => {
+          setActiveDynamicKey(null);
+          setDynamicAnalytics(null);
+        }}
       />
     </div>
   );
