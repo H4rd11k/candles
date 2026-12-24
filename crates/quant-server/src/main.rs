@@ -1,3 +1,4 @@
+mod alerts;
 mod auth;
 mod bybit;
 mod ingest;
@@ -81,7 +82,11 @@ fn resolve_web_dist_dir() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("web/dist"))
 }
 
-pub fn build_app(state: AppState, limiter: RateLimiter) -> Router {
+pub fn build_app(
+    state: AppState,
+    limiter: RateLimiter,
+    alerts_hub: Arc<alerts::SignalAlertHub>,
+) -> Router {
     let dist_dir = resolve_web_dist_dir();
     let index_file = dist_dir.join("index.html");
     let serve_widget = ServeFile::new(&index_file);
@@ -104,6 +109,10 @@ pub fn build_app(state: AppState, limiter: RateLimiter) -> Router {
         .route("/api/v1/paper/close", post(paper::post_paper_close))
         .route("/api/v1/paper/config", post(paper::post_paper_config))
         .route("/api/v1/paper/reset", post(paper::post_paper_reset))
+        .route(
+            "/api/v1/alerts/signals",
+            get(alerts::get_signal_alerts).with_state(alerts_hub),
+        )
         .route("/api/v1/network/info", get(get_network_info))
         .route("/api/v1/widget/summary", get(get_widget_summary))
         .route("/api/v1/widget/{symbol}", get(get_widget_json))
@@ -263,7 +272,13 @@ async fn main() {
         ws_clients,
         server_port,
     };
-    let app = build_app(state, limiter);
+    let alerts_hub = Arc::new(alerts::SignalAlertHub::new(alerts::telegram_configured()));
+    alerts::spawn_signal_alerts(
+        alerts_hub.clone(),
+        state.snap_rx.clone(),
+        state.registry.clone(),
+    );
+    let app = build_app(state, limiter, alerts_hub);
 
     let listener = tokio::net::TcpListener::bind(&bind_addr)
         .await
@@ -311,7 +326,15 @@ mod tests {
             ws_clients: Arc::new(AtomicUsize::new(0)),
             server_port: 8787,
         };
-        (build_app(state, limiter), hub, snap_tx)
+        (
+            build_app(
+                state,
+                limiter,
+                Arc::new(alerts::SignalAlertHub::with_cooldown_secs(900, false)),
+            ),
+            hub,
+            snap_tx,
+        )
     }
 
     fn test_app() -> (Router, Arc<RwLock<EngineHub>>) {
