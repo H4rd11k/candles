@@ -15,8 +15,11 @@ use std::time::Duration;
 use quant_core::{feature_schema_fingerprint, VenueId};
 
 use crate::causal::{export_dataset_csv, extract_causal_dataset};
+use crate::gbdt::GbdtTrainConfig;
 use crate::loader::load_or_fetch_bars;
-use crate::walkforward::{format_markdown_report, run_purged_walk_forward, WalkForwardReport};
+use crate::walkforward::{
+    format_markdown_report, run_purged_walk_forward, WalkForwardConfig, WalkForwardReport,
+};
 
 struct CliArgs {
     days: u64,
@@ -25,6 +28,7 @@ struct CliArgs {
     folds: usize,
     symbols: Vec<(VenueId, String)>,
     export_csv: bool,
+    wf_cfg: WalkForwardConfig,
 }
 
 fn parse_args() -> CliArgs {
@@ -34,6 +38,7 @@ fn parse_args() -> CliArgs {
     let mut folds = 4usize;
     let mut export_csv = false;
     let mut symbols_raw = "BTCUSDT,ETHUSDT,SOLUSDT,BYBIT:SUIUSDT".to_string();
+    let mut wf_cfg = WalkForwardConfig::default();
 
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1;
@@ -58,6 +63,37 @@ fn parse_args() -> CliArgs {
             "--symbols" if i + 1 < args.len() => {
                 symbols_raw = args[i + 1].clone();
                 i += 2;
+            }
+            "--max-depth" if i + 1 < args.len() => {
+                wf_cfg.gbdt.max_depth = args[i + 1].parse().unwrap_or(wf_cfg.gbdt.max_depth);
+                i += 2;
+            }
+            "--reg-lambda" if i + 1 < args.len() => {
+                wf_cfg.gbdt.reg_lambda = args[i + 1].parse().unwrap_or(wf_cfg.gbdt.reg_lambda);
+                i += 2;
+            }
+            "--min-gain" if i + 1 < args.len() => {
+                wf_cfg.gbdt.min_split_gain =
+                    args[i + 1].parse().unwrap_or(wf_cfg.gbdt.min_split_gain);
+                i += 2;
+            }
+            "--min-child" if i + 1 < args.len() => {
+                wf_cfg.gbdt.min_child_samples =
+                    args[i + 1].parse().unwrap_or(wf_cfg.gbdt.min_child_samples);
+                i += 2;
+            }
+            "--max-entropy" if i + 1 < args.len() => {
+                wf_cfg.max_perm_entropy =
+                    args[i + 1].parse().unwrap_or(wf_cfg.max_perm_entropy);
+                i += 2;
+            }
+            "--min-ev" if i + 1 < args.len() => {
+                wf_cfg.min_ev_bps = args[i + 1].parse().unwrap_or(wf_cfg.min_ev_bps);
+                i += 2;
+            }
+            "--no-fs" => {
+                wf_cfg.gbdt.enable_feature_selection = false;
+                i += 1;
             }
             "--export-csv" => {
                 export_csv = true;
@@ -84,6 +120,8 @@ fn parse_args() -> CliArgs {
         })
         .collect();
 
+    let _ = GbdtTrainConfig::default();
+
     CliArgs {
         days,
         horizon_mins,
@@ -91,6 +129,7 @@ fn parse_args() -> CliArgs {
         folds,
         symbols,
         export_csv,
+        wf_cfg,
     }
 }
 
@@ -161,6 +200,7 @@ async fn main() {
             cli.horizon_mins,
             cli.step_bars,
             cli.folds,
+            &cli.wf_cfg,
         );
         println!("{}", format_markdown_report(&report));
 

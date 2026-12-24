@@ -19,26 +19,32 @@ pub struct GbdtTrainConfig {
     pub max_depth: usize,
     pub min_child_samples: usize,
     pub reg_lambda: f64,
+    pub min_split_gain: f64,
     pub learning_rate: f64,
     pub subsample: f64,
     pub colsample: f64,
     pub num_bins: usize,
     pub purge_bars: usize,
+    pub overlap_bars: usize,
+    pub enable_feature_selection: bool,
     pub seed: u64,
 }
 
 impl Default for GbdtTrainConfig {
     fn default() -> Self {
         Self {
-            num_trees: 60,
-            max_depth: 4,
-            min_child_samples: 120,
-            reg_lambda: 10.0,
-            learning_rate: 0.05,
-            subsample: 0.75,
-            colsample: 0.70,
-            num_bins: 48,
+            num_trees: 80,
+            max_depth: 3,
+            min_child_samples: 200,
+            reg_lambda: 30.0,
+            min_split_gain: 0.25,
+            learning_rate: 0.03,
+            subsample: 0.70,
+            colsample: 0.65,
+            num_bins: 32,
             purge_bars: 30,
+            overlap_bars: 12,
+            enable_feature_selection: true,
             seed: 42,
         }
     }
@@ -89,6 +95,21 @@ pub fn train_gbdt(samples: &[CausalSample], cfg: &GbdtTrainConfig) -> GbdtArtifa
     // Precompute quantile bin thresholds strictly on `fit_slice`
     let thresholds = build_quantile_bins(fit_slice, cfg.num_bins);
 
+    // Strictly causal in-fold feature selection on `fit_slice` only (Zero Lookahead):
+    // 1. Always exclude constant/dead features (empty quantile cuts, e.g., zeroed derivatives in OHLCV mode).
+    // 2. Optionally filter out features whose correlation with the target flips sign across chronological halves of `fit_slice`.
+    let candidate_features = select_causal_features(fit_slice, &thresholds, cfg);
+
+    // Overlap-aware effective regularization so 60m/240m overlapping samples do not overfit
+    let overlap = cfg.overlap_bars.max(1);
+    let eff_min_child = cfg
+        .min_child_samples
+        .max((overlap * 14).min(fit_slice.len() / 6));
+    let eff_cfg = GbdtTrainConfig {
+        min_child_samples: eff_min_child,
+        ..cfg.clone()
+    };
+
     // Base score = log-odds of positive rate in `fit_slice`
     let pos_rate = (fit_slice.iter().map(|s| s.label_y_perp).sum::<f64>()
         / fit_slice.len() as f64)
@@ -100,14 +121,21 @@ pub fn train_gbdt(samples: &[CausalSample], cfg: &GbdtTrainConfig) -> GbdtArtifa
     let mut grad = vec![0.0_f64; fit_slice.len()];
     let mut hess = vec![0.0_f64; fit_slice.len()];
     let mut feature_gain = [0.0_f64; NUM_MODEL_FEATURES];
-    let mut trees = Vec::with_capacity(cfg.num_trees);
-    let mut rng = XorShift64::new(cfg.seed);
+    let mut trees = Vec::with_capacity(eff_cfg.num_trees);
+    let mut rng = XorShift64::new(eff_cfg.seed);
 
-    let mut best_cal_loss = f64::INFINITY;
+    let mut best_cal_loss = {
+        let p0 = sigmoid(base_score).clamp(1e-6, 1.0 - 1e-6);
+        cal_slice
+            .iter()
+            .map(|s| -(s.label_y_perp * p0.ln() + (1.0 - s.label_y_perp) * (1.0 - p0).ln()))
+            .sum::<f64>()
+            / cal_slice.len() as f64
+    };
     let mut best_num_trees = 0usize;
     let mut stale_rounds = 0usize;
 
-    for _round in 0..cfg.num_trees {
+    for _round in 0..eff_cfg.num_trees {
         for (i, s) in fit_slice.iter().enumerate() {
             let p = sigmoid(fit_margins[i]);
             grad[i] = p - s.label_y_perp;
@@ -117,23 +145,23 @@ pub fn train_gbdt(samples: &[CausalSample], cfg: &GbdtTrainConfig) -> GbdtArtifa
         // Row subsampling
         let mut active_rows = Vec::with_capacity(fit_slice.len());
         for i in 0..fit_slice.len() {
-            if rng.next_f64() <= cfg.subsample {
+            if rng.next_f64() <= eff_cfg.subsample {
                 active_rows.push(i);
             }
         }
-        if active_rows.len() < cfg.min_child_samples * 2 {
+        if active_rows.len() < eff_cfg.min_child_samples * 2 {
             active_rows = (0..fit_slice.len()).collect();
         }
 
-        // Column subsampling
-        let mut active_cols = Vec::with_capacity(NUM_MODEL_FEATURES);
-        for f in 0..NUM_MODEL_FEATURES {
-            if rng.next_f64() <= cfg.colsample {
+        // Column subsampling strictly from live / selected candidate features
+        let mut active_cols = Vec::with_capacity(candidate_features.len());
+        for &f in &candidate_features {
+            if rng.next_f64() <= eff_cfg.colsample {
                 active_cols.push(f);
             }
         }
         if active_cols.is_empty() {
-            active_cols = (0..NUM_MODEL_FEATURES).collect();
+            active_cols = candidate_features.clone();
         }
 
         let tree = build_tree(
@@ -143,16 +171,16 @@ pub fn train_gbdt(samples: &[CausalSample], cfg: &GbdtTrainConfig) -> GbdtArtifa
             &active_rows,
             &active_cols,
             &thresholds,
-            cfg,
+            &eff_cfg,
             &mut feature_gain,
         );
 
         for (i, s) in fit_slice.iter().enumerate() {
-            fit_margins[i] += cfg.learning_rate * tree.predict(&s.features.values);
+            fit_margins[i] += eff_cfg.learning_rate * tree.predict(&s.features.values);
         }
         let mut cal_loss = 0.0;
         for (i, s) in cal_slice.iter().enumerate() {
-            cal_margins[i] += cfg.learning_rate * tree.predict(&s.features.values);
+            cal_margins[i] += eff_cfg.learning_rate * tree.predict(&s.features.values);
             let p = sigmoid(cal_margins[i]).clamp(1e-6, 1.0 - 1e-6);
             cal_loss += -(s.label_y_perp * p.ln() + (1.0 - s.label_y_perp) * (1.0 - p).ln());
         }
@@ -165,41 +193,36 @@ pub fn train_gbdt(samples: &[CausalSample], cfg: &GbdtTrainConfig) -> GbdtArtifa
             stale_rounds = 0;
         } else {
             stale_rounds += 1;
-            if stale_rounds >= 10 {
+            if stale_rounds >= 12 {
                 break;
             }
         }
     }
 
-    if best_num_trees > 0 && best_num_trees < trees.len() {
+    if best_num_trees < trees.len() {
         trees.truncate(best_num_trees);
     }
 
-    // Recompute calibration margins at best tree count and fit Platt scaling (a, b)
+    // Recompute calibration margins at best tree count and fit guarded Platt scaling (a, b)
     let raw_cal: Vec<f64> = cal_slice
         .iter()
         .map(|s| {
             let mut m = base_score;
             for t in &trees {
-                m += cfg.learning_rate * t.predict(&s.features.values);
+                m += eff_cfg.learning_rate * t.predict(&s.features.values);
             }
             m
         })
         .collect();
     let cal_y: Vec<f64> = cal_slice.iter().map(|s| s.label_y_perp).collect();
-    let (platt_a, platt_b) = fit_platt_scaling(&raw_cal, &cal_y);
-
-    // Validation Brier score on purged calibration slice
-    let val_brier = raw_cal
-        .iter()
-        .zip(cal_y.iter())
-        .map(|(&m, &y)| {
-            let p = sigmoid(platt_a * m + platt_b).clamp(P_WIN_FLOOR, P_WIN_CEILING);
-            let d = p - y;
-            d * d
-        })
-        .sum::<f64>()
-        / cal_y.len().max(1) as f64;
+    let (cand_a, cand_b) = fit_platt_scaling(&raw_cal, &cal_y);
+    let raw_brier = brier_for_platt(&raw_cal, &cal_y, 1.0, 0.0);
+    let cal_brier = brier_for_platt(&raw_cal, &cal_y, cand_a, cand_b);
+    let (platt_a, platt_b, val_brier) = if cal_brier < raw_brier {
+        (cand_a, cand_b, cal_brier)
+    } else {
+        (1.0, 0.0, raw_brier)
+    };
 
     // Aggregate 26-feature gain into 4 semantic groups: [flow, deriv, regime, structure]
     let g_flow: f64 = feature_gain[0] + feature_gain[19] + feature_gain[20] + feature_gain[21];
@@ -338,7 +361,7 @@ fn build_node(
     }
 
     let parent_score = (total_g * total_g) / (total_h + cfg.reg_lambda);
-    let mut best_gain = 1e-4; // min split gain gamma
+    let mut best_gain = cfg.min_split_gain.max(1e-4); // min split gain gamma
     let mut best_feat = 0usize;
     let mut best_thresh = 0.0_f32;
 
@@ -384,7 +407,7 @@ fn build_node(
         }
     }
 
-    if best_gain <= 1e-4 {
+    if best_gain <= cfg.min_split_gain.max(1e-4) {
         return node_idx;
     }
 
@@ -439,6 +462,92 @@ fn build_node(
     node_idx
 }
 
+fn brier_for_platt(raw_margins: &[f64], labels: &[f64], a: f64, b: f64) -> f64 {
+    raw_margins
+        .iter()
+        .zip(labels.iter())
+        .map(|(&m, &y)| {
+            let p = sigmoid(a * m + b).clamp(P_WIN_FLOOR, P_WIN_CEILING);
+            let d = p - y;
+            d * d
+        })
+        .sum::<f64>()
+        / labels.len().max(1) as f64
+}
+
+/// Strictly causal in-fold feature selection using ONLY `fit_slice`.
+/// Excludes dead/constant features and (when enabled) keeps features whose correlation with
+/// `label_y_perp` maintains consistent sign across purged chronological halves of `fit_slice`.
+fn select_causal_features(
+    fit_slice: &[CausalSample],
+    thresholds: &[Vec<f32>],
+    cfg: &GbdtTrainConfig,
+) -> Vec<usize> {
+    let live: Vec<usize> = (0..NUM_MODEL_FEATURES)
+        .filter(|&f| !thresholds[f].is_empty())
+        .collect();
+    if !cfg.enable_feature_selection || fit_slice.len() < 400 || live.len() <= 6 {
+        return live;
+    }
+
+    let half_gap = cfg.purge_bars.min(fit_slice.len() / 8);
+    let mid = fit_slice.len() / 2;
+    let h1 = &fit_slice[..mid.saturating_sub(half_gap / 2)];
+    let h2 = &fit_slice[(mid + half_gap / 2).min(fit_slice.len())..];
+    if h1.len() < 100 || h2.len() < 100 {
+        return live;
+    }
+
+    let mut stable = Vec::with_capacity(live.len());
+    let mut ranked = Vec::with_capacity(live.len());
+    for &f in &live {
+        let c1 = feature_target_corr(h1, f);
+        let c2 = feature_target_corr(h2, f);
+        let stability_score = c1.abs().min(c2.abs());
+        ranked.push((stability_score, f));
+        // Keep features that have consistent sign across both halves of `fit_slice`
+        if c1 * c2 > 0.0 && stability_score >= 0.005 {
+            stable.push(f);
+        }
+    }
+
+    if stable.len() >= 6 {
+        stable
+    } else {
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+        ranked.into_iter().take(10).map(|(_, f)| f).collect()
+    }
+}
+
+fn feature_target_corr(samples: &[CausalSample], feat_idx: usize) -> f64 {
+    let n = samples.len() as f64;
+    if n < 10.0 {
+        return 0.0;
+    }
+    let mut mx = 0.0;
+    let mut my = 0.0;
+    for s in samples {
+        mx += s.features.values[feat_idx] as f64;
+        my += s.label_y_perp;
+    }
+    mx /= n;
+    my /= n;
+    let (mut num, mut dx, mut dy) = (0.0, 0.0, 0.0);
+    for s in samples {
+        let vx = s.features.values[feat_idx] as f64 - mx;
+        let vy = s.label_y_perp - my;
+        num += vx * vy;
+        dx += vx * vx;
+        dy += vy * vy;
+    }
+    let denom = (dx * dy).sqrt();
+    if denom < 1e-12 {
+        0.0
+    } else {
+        num / denom
+    }
+}
+
 /// Fits L2-regularized Platt scaling `p = sigmoid(a * raw_margin + b)` via Newton-Raphson.
 fn fit_platt_scaling(raw_margins: &[f64], labels: &[f64]) -> (f64, f64) {
     if raw_margins.len() < 20 {
@@ -446,7 +555,7 @@ fn fit_platt_scaling(raw_margins: &[f64], labels: &[f64]) -> (f64, f64) {
     }
     let mut a = 1.0_f64;
     let mut b = 0.0_f64;
-    let l2 = 2.0_f64;
+    let l2 = 5.0_f64;
     let n = raw_margins.len() as f64;
 
     for _ in 0..25 {

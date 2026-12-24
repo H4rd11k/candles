@@ -52,6 +52,23 @@ pub struct WalkForwardReport {
     pub verdict_reasons: Vec<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct WalkForwardConfig {
+    pub gbdt: GbdtTrainConfig,
+    pub max_perm_entropy: f64,
+    pub min_ev_bps: f64,
+}
+
+impl Default for WalkForwardConfig {
+    fn default() -> Self {
+        Self {
+            gbdt: GbdtTrainConfig::default(),
+            max_perm_entropy: 0.92,
+            min_ev_bps: 5.0,
+        }
+    }
+}
+
 /// Runs rolling Purged Walk-Forward CV on `samples` (strictly chronological) and returns
 /// both the full OOS report and the final GBDT artifact trained on the latest window.
 pub fn run_purged_walk_forward(
@@ -60,6 +77,7 @@ pub fn run_purged_walk_forward(
     horizon_mins: usize,
     step_bars: usize,
     num_folds: usize,
+    wf_cfg: &WalkForwardConfig,
 ) -> (WalkForwardReport, GbdtArtifact) {
     let n = samples.len();
     let num_folds = num_folds.clamp(3, 6);
@@ -71,9 +89,11 @@ pub fn run_purged_walk_forward(
     let remaining = n.saturating_sub(init_train + purge_samples);
     let fold_test_len = (remaining / num_folds).max(100);
 
+    let overlap_bars = (horizon_mins / step_bars.max(1)).max(1);
     let cfg = GbdtTrainConfig {
-        purge_bars: (horizon_mins / step_bars.max(1)).max(8),
-        ..GbdtTrainConfig::default()
+        purge_bars: overlap_bars.max(8),
+        overlap_bars,
+        ..wf_cfg.gbdt.clone()
     };
 
     let mut folds = Vec::with_capacity(num_folds);
@@ -108,8 +128,24 @@ pub fn run_purged_walk_forward(
         let base_probs: Vec<f64> = test_slice.iter().map(|s| s.baseline_p_win).collect();
 
         let bh_pct = buy_and_hold_return_pct(test_slice);
-        let baseline_perp = evaluate_strategy("Baseline-1 (Online)", test_slice, &base_probs, 11.0, 5.0, horizon_mins);
-        let ml_gbdt_perp = evaluate_strategy("ML-GBDT (Platt)", test_slice, &ml_probs, 11.0, 5.0, horizon_mins);
+        let baseline_perp = evaluate_strategy(
+            "Baseline-1 (Online)",
+            test_slice,
+            &base_probs,
+            11.0,
+            wf_cfg.min_ev_bps,
+            wf_cfg.max_perm_entropy,
+            horizon_mins,
+        );
+        let ml_gbdt_perp = evaluate_strategy(
+            "ML-GBDT (Platt)",
+            test_slice,
+            &ml_probs,
+            11.0,
+            wf_cfg.min_ev_bps,
+            wf_cfg.max_perm_entropy,
+            horizon_mins,
+        );
 
         for (i, s) in test_slice.iter().enumerate() {
             oos_samples.push(s);
@@ -139,7 +175,8 @@ pub fn run_purged_walk_forward(
         &oos_owned,
         &oos_base_probs,
         11.0,
-        5.0,
+        wf_cfg.min_ev_bps,
+        wf_cfg.max_perm_entropy,
         horizon_mins,
     );
     let oos_ml_gbdt_perp = evaluate_strategy(
@@ -147,16 +184,21 @@ pub fn run_purged_walk_forward(
         &oos_owned,
         &oos_ml_probs,
         11.0,
-        5.0,
+        wf_cfg.min_ev_bps,
+        wf_cfg.max_perm_entropy,
         horizon_mins,
     );
 
     // Fee breakeven sensitivity sweep on OOS ML-GBDT
+    let maker_min_ev = (wf_cfg.min_ev_bps * 0.6).min(3.0);
     let fee_sensitivity = vec![
-        evaluate_strategy("ML-GBDT @ 20 bps (Spot)", &oos_owned, &oos_ml_probs, 20.0, 5.0, horizon_mins),
-        evaluate_strategy("ML-GBDT @ 11 bps (Perp Taker)", &oos_owned, &oos_ml_probs, 11.0, 5.0, horizon_mins),
-        evaluate_strategy("ML-GBDT @ 4 bps (Perp Maker)", &oos_owned, &oos_ml_probs, 4.0, 3.0, horizon_mins),
-        evaluate_strategy("ML-GBDT @ 0 bps (Gross)", &oos_owned, &oos_ml_probs, 0.0, 0.0, horizon_mins),
+        evaluate_strategy("ML-GBDT @ 20 bps (Spot)", &oos_owned, &oos_ml_probs, 20.0, wf_cfg.min_ev_bps, wf_cfg.max_perm_entropy, horizon_mins),
+        evaluate_strategy("ML-GBDT @ 11 bps (Perp Taker)", &oos_owned, &oos_ml_probs, 11.0, wf_cfg.min_ev_bps, wf_cfg.max_perm_entropy, horizon_mins),
+        evaluate_strategy("ML-GBDT @ 8 bps (VIP Taker)", &oos_owned, &oos_ml_probs, 8.0, wf_cfg.min_ev_bps.min(4.0), wf_cfg.max_perm_entropy, horizon_mins),
+        evaluate_strategy("ML-GBDT @ 6 bps (Hybrid)", &oos_owned, &oos_ml_probs, 6.0, maker_min_ev, wf_cfg.max_perm_entropy, horizon_mins),
+        evaluate_strategy("ML-GBDT @ 4 bps (Perp Maker)", &oos_owned, &oos_ml_probs, 4.0, maker_min_ev, wf_cfg.max_perm_entropy, horizon_mins),
+        evaluate_strategy("ML-GBDT @ 2 bps (VIP Maker)", &oos_owned, &oos_ml_probs, 2.0, 1.0, wf_cfg.max_perm_entropy, horizon_mins),
+        evaluate_strategy("ML-GBDT @ 0 bps (Gross)", &oos_owned, &oos_ml_probs, 0.0, 0.0, wf_cfg.max_perm_entropy, horizon_mins),
     ];
 
     // Strict Institutional Go / No-Go Gate (Section 6 of MODULE_A spec)
@@ -250,6 +292,7 @@ fn evaluate_strategy(
     probs: &[f64],
     cost_bps: f64,
     min_ev_bps: f64,
+    max_perm_entropy: f64,
     horizon_mins: usize,
 ) -> StrategyMetrics {
     let total_bars = samples.len();
@@ -295,7 +338,7 @@ fn evaluate_strategy(
             continue;
         }
         // Veto Gate: reject high-entropy noise
-        if s.perm_entropy >= 0.92 {
+        if s.perm_entropy >= max_perm_entropy {
             continue;
         }
         let ev_net_bps = p_win * s.tp_bps - (1.0 - p_win) * s.sl_bps - cost_bps;
