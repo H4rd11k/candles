@@ -1740,6 +1740,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "quant-backtest"
+version = "0.1.0"
+dependencies = [
+ "quant-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "quant-core"
 version = "0.1.0"
 dependencies = [
